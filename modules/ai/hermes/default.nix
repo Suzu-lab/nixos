@@ -33,10 +33,17 @@ in
     # even on loopback (gateway/platforms/api_server.py `_api_key_passes_startup_guard`).
     sops.secrets.hermes_env = { };
 
+    # Rendered with a guaranteed trailing newline. Without one, Hermes' startup
+    # `sanitize_env_file()` (hermes_cli/config.py:2338) rewrites .env to add it, through a mkstemp
+    # temp file (0600) with preserve_mode=False — so .env ends up 0600 hermes:hermes and the host
+    # CLI dies with PermissionError at import. A trailing blank line is preserved verbatim, so an
+    # extra newline here is harmless if the sops value already ends in one.
+    sops.templates."hermes.env".content = "${config.sops.placeholder.hermes_env}\n";
+
     services.hermes-agent = {
       enable = true;
 
-      environmentFiles = [ config.sops.secrets.hermes_env.path ];
+      environmentFiles = [ config.sops.templates."hermes.env".path ];
 
       # Puts `hermes` on PATH and exports HERMES_HOME system-wide, so `hermes doctor` /
       # `hermes pets` run by Suzu read the service's state instead of making a second ~/.hermes.

@@ -1,0 +1,15 @@
+{
+  "source": "NousResearch/hermes-agent agent/pet/constants.py at d29961679cdf (2026-11-10). Re-check against the pinned revision.",
+  "frame_w": 192,
+  "frame_h": 208,
+  "columns": 8,
+  "rows": ["idle", "running-right", "running-left", "waving", "jumping", "failed", "waiting", "running", "review"],
+  "frames_per_state": 6,
+  "loop_ms": 1100,
+  "pet": {
+    "id": "reika-kitsune",
+    "displayName": "Reika",
+    "description": "Chibi white foxgirl in a sakura yukata. Smug.",
+    "spritesheetPath": "spritesheet.webp"
+  }
+}
