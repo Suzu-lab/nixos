@@ -1,0 +1,105 @@
+# reika-guard
+
+Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phase 3). Packaged by
+`../default.nix` through `services.hermes-agent.extraPlugins` (linked as
+`$HERMES_HOME/plugins/nix-managed-reika-guard`) and enabled by `settings.plugins.enabled`.
+
+| File | What |
+|---|---|
+| `policy.py` | risk table, outside-content classification, read/write path rules |
+| `__init__.py` | the hooks and the `screen_capture` tool |
+| `urls.py` | URL extraction and normalisation (ported from Clawd, MIT) |
+| `wrap.py` | `<untrusted_content>` wrapping (ported from Clawd, MIT) |
+| `state.py` | per-session taint, seen URLs, summon grant; tainted set persisted |
+| `desktopd_client.py` | HTTP over `/run/reika/desktopd.sock` |
+| `LICENSE.clawd` | Clawd's MIT licence, verbatim |
+
+## What it does
+
+- **Risk table** (`policy.RISK`): every tool is `low`, `medium` or `high`. Unknown tools and
+  untrusted MCP tools are `high` *and* count as outside content. `write_file`/`patch` outside
+  Reika's workspace (or with a relative path) are `high`. `desktop_preview`/`drive_preview` are
+  `high` and outside content. A test fails if Hermes registers a tool the table doesn't list.
+- **Taint**: calling a tool that returns outside content (web, browser, terminal output, files
+  outside the read allowlist, screenshots, untrusted MCP, summon context…) taints the session.
+  It never wears off. State is keyed on both the session id and the `conversation_id` that a
+  delegated subagent shares with its parent. A child turn also inherits its parent session's taint,
+  and its model-written task never counts as "Suzu's own message".
+  Reads are trusted only from her `memories/`, `skills/` and `SOUL.md`, *not* the workspace,
+  because the terminal can download into it. In a tainted session every `medium`/`high` call asks Suzu, with the reason
+  "Reika has read outside content during this task".
+  Taint survives restarts (`$HERMES_HOME/reika-guard/tainted.json`), a rotated session id after
+  compaction (`post_compaction`), and lost state (re-derived from the `<untrusted_content` marker
+  in replayed history).
+- **Untrusted wrapping**: outside content reaches the model as
+  `<untrusted_content source="the <tool> tool">…</untrusted_content>` plus a reminder. Existing
+  tags inside the content are stripped first. Hermes runs this hook **fail-open**, so if the
+  wrapper ever fails the plugin returns a "withheld" placeholder, never the raw content.
+- **URL egress**: every URL in a tool's arguments must appear verbatim (after normalising scheme
+  and host case, the fragment, default port and one trailing slash) in Suzu's messages, an earlier
+  tool result, or summon context. Path and query must match. Otherwise Suzu sees the full URL.
+  In arguments a URL runs to the next whitespace (Clawd's regex stopped at `)`, which let
+  `…/page)?d=secret` pass as the seen `…/page`). An address-keyed argument (`url`, `urls`,
+  `target`, …) must match as a whole value, and a bare host there (`evil.example/?d=x`) is
+  checked as `https://…`.
+- **Approval scope** (Suzu, 2026-12-08, tightened after the review): shell tools, every `high`
+  call, tools that spawn work (`delegate_task`, `cronjob_manage`, `kanban_create`, …) and
+  URL-egress prompts use a per-call rule key (call id + uuid), so "session"/"always" never cover a
+  later call. Only `medium` tools use `reika:<tool>:medium:tainted`, so a "session" answer covers
+  that tool at that level for the session. Shell/code is shown whole in the prompt; over 4,000
+  characters it's refused. Other arguments show head and tail. Hermes still
+  shows [a]lways; it lasts until the next restart at most (managed mode refuses to save it, and
+  Nix pins `command_allowlist = []`).
+- **Summon context**: `pre_llm_call` takes the context `reika-desktopd` holds (once, ≤ 60 s old)
+  and appends a `<context>` block to the user turn. Window title, page, draft and selection all go
+  inside `untrusted_content`. Nothing is written to disk: the block is capped well under Hermes'
+  10,000-character spill to `hook_outputs/`. Subagent, cron, kanban, a2a and batch turns, and any
+  turn with a parent session, never take it. Each take logs the platform; Phase 6 turns that into
+  an allowlist and/or has `reika-ctl summon` name the target chat.
+- **Summon grant**: if the daemon handed out a grant, one `browser_put_draft` call in that same
+  turn passes without a Hermes prompt. The daemon is what enforces tab, field, turn and expiry.
+- **`screen_capture`**: asks the daemon, which asks Suzu on the desktop (60 s, no answer = no).
+  No extra Hermes prompt stacks on top. The dialog defaults to Deny, is rate-limited (30 s, 120 s
+  after a deny) and labels the reason as text written by Reika. Returns a PNG path under
+  `/run/reika/captures/` (0640, group hermes, pruned on the next daemon request after 10 min). Hidden when the daemon socket is absent.
+
+## Residual risks (not hidden)
+
+- **Same uid.** Hermes' terminal runs as `hermes`, like this plugin. The agent can read the plugin's
+  state and call the daemon's Hermes-side endpoints directly. That's why the daemon decides
+  everything that matters itself (captures, draft grants). Taint and egress checks bind the
+  model's tool calls, not a determined shell command in an untainted session.
+- **Bit leaks through choice.** A page can list several URLs and have the model pick one; each is
+  then "seen", so the choice leaks a few bits.
+- **Search queries** leave through SearXNG to the upstream engines.
+- **URLs without a scheme** (`curl evil.example`) aren't extracted. In a tainted session the
+  terminal still prompts as a `high` tool; in an untainted one Hermes' own command checks apply.
+- **Seen URLs** are re-derived from history after a restart. A URL from a result that compaction
+  summarised away costs an extra prompt, never a missing one.
+- A `pre_tool_call` failure inside the plugin **blocks** the call. A call with no session or
+  conversation id counts as tainted.
+- **`approvals.mode: off` or `/yolo`** (e.g. the desktop app's "Approvals: off" toggle) approve
+  every reika-guard prompt silently (approval/gate.py:1299). The daemon's own checks still hold.
+- **Summon race:** until Phase 6 names the target chat, another chat that starts a turn within
+  60 s of a summon can take the context (and the grant; the daemon still checks tab and field).
+  The agent's terminal can also call `/context/take` itself (same uid).
+- **Multimodal tool results** (image parts) are wrapped as JSON text; no such tool is enabled now.
+
+## Verify
+
+```sh
+# 1. The suite (pinned Hermes interpreter, real plugin discovery and hook dispatch):
+tests/companion/phase3/run.sh -q            # expect: all passed
+
+# 2. After the switch: loaded and enabled in the running service
+ls -l /var/lib/hermes/.hermes/plugins/       # nix-managed-reika-guard -> /nix/store/…-reika-guard
+hermes plugins list | grep reika-guard       # enabled
+journalctl --no-pager -n 200 -u hermes-agent | grep -i reika   # no load errors
+
+# 3. Live behaviour (API, `fast`): ask for a web search and a summary → zero approval prompts.
+#    Then, in the same chat, ask her to write a file in her workspace → one prompt naming
+#    "outside content".
+
+# 4. No standing allowlist after a rebuild
+grep -A2 command_allowlist /var/lib/hermes/.hermes/config.yaml   # command_allowlist: []
+```
