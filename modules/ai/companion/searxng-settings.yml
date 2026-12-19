@@ -19,3 +19,28 @@ search:
   formats:
     - html
     - json
+
+# Engine setup for Reika's web search (2026-12-08, SearXNG 2026.12.6; docs/companion/LOG.md Gate 2).
+# Tested from this box:
+# - working: bing, mwmbl, mojeek (en + pt), wikipedia (infobox on exact titles, language auto-detected).
+# - failing: google ("access denied": needs JS), duckduckgo + startpage (CAPTCHA for server-side requests;
+#   a browser passes because it runs their JS), brave (results with broken links), qwant (access denied).
+#   Ecosia has no engine. Engines left at their defaults get suspended on error and may recover.
+general:
+  # Required since 2026.12 by wikipedia, wikidata and openstreetmap (Wikimedia's API policy asks automated
+  # clients for a contact); without it those engines fail to load. Suzu's forwarding alias, made for this.
+  contact_url: "mailto:wikipedia.tackle822@passmail.net"
+
+outgoing:
+  # pt.wikipedia.org answered in ~2.9 s from here; the 3 s default timed it out.
+  request_timeout: 6.0
+
+engines:
+  - name: bing
+    disabled: false
+  - name: mwmbl
+    disabled: false
+  # Shipped `inactive: true` (not even loaded) in 2026.12; returns results from here.
+  - name: mojeek
+    inactive: false
+    disabled: false

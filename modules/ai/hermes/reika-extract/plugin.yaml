@@ -1,0 +1,7 @@
+name: reika-extract
+version: "0.1.0"
+description: "Local web_extract backend: fetches a page over plain HTTP(S) and returns its readable text. No JavaScript, no cloud service."
+author: "Suzu (local plugin)"
+kind: backend
+provides_web_providers:
+  - reika-local

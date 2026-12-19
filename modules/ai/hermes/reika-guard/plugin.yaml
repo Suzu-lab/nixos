@@ -1,6 +1,6 @@
 name: reika-guard
 version: "0.1.0"
-description: "Reika's safety layer: risk table, session taint, untrusted-content wrapping, exact-URL egress check, summon context from reika-desktopd, and the screen_capture tool."
+description: "Reika's safety layer: risk table, session taint, untrusted-content wrapping, exact-URL egress check, summon context from reika-desktopd, and the screen_capture and browser_* tools."
 author: "Suzu (local plugin; wrapUntrusted and URL logic ported from clawd-desktop-buddy, MIT)"
 provides_hooks:
   - pre_llm_call

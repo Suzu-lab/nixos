@@ -1,13 +1,13 @@
 # reika-guard
 
-Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phase 3). Packaged by
+Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phases 3-4). Packaged by
 `../default.nix` through `services.hermes-agent.extraPlugins` (linked as
 `$HERMES_HOME/plugins/nix-managed-reika-guard`) and enabled by `settings.plugins.enabled`.
 
 | File | What |
 |---|---|
 | `policy.py` | risk table, outside-content classification, read/write path rules |
-| `__init__.py` | the hooks and the `screen_capture` tool |
+| `__init__.py` | the hooks, `screen_capture` and the `browser_*` tools |
 | `urls.py` | URL extraction and normalisation (ported from Clawd, MIT) |
 | `wrap.py` | `<untrusted_content>` wrapping (ported from Clawd, MIT) |
 | `state.py` | per-session taint, seen URLs, summon grant; tainted set persisted |
@@ -62,6 +62,22 @@ Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phase 3).
   No extra Hermes prompt stacks on top. The dialog defaults to Deny, is rate-limited (30 s, 120 s
   after a deny) and labels the reason as text written by Reika. Returns a PNG path under
   `/run/reika/captures/` (0640, group hermes, pruned on the next daemon request after 10 min). Hidden when the daemon socket is absent.
+- **Browser tools** (Phase 4, toolset `reika`, on by default for plugin toolsets, hidden when the
+  daemon socket is absent). The daemon serves them through the Zen extension
+  (`../../reika-desktopd/README.md`):
+  - `browser_get_page` (`low`): title, address and readable text (≤ 24,000 chars) of Suzu's
+    **active** Zen tab. No argument can name another tab.
+  - `browser_get_draft` (`low`): the text of the focused text field in that tab.
+  - `browser_put_draft` (`medium`): replaces that field's text. The handler sends the summon grant
+    stored for the session; without one it refuses before calling the daemon. Hermes passes no
+    `turn_id` to tool handlers (tools/calls.py:276-283), so it sends the grant's own turn. The
+    "same turn" rule is the plugin's (`pre_tool_call`: no prompt only on the grant's turn); the
+    daemon checks grant id, single use, expiry, and that the same tab and field are focused now.
+    A Hermes "allow" without a live grant writes nothing.
+    Every refusal (no grant, or the daemon's) ends with `PUT_REFUSED_HINT`: don't try other tools,
+    since `browser_exec` is a separate headless Chromium; give Suzu the text in the chat and tell him
+    to summon with refine. Added after Reika reached for `browser_exec` live.
+  - Page and draft results are outside content: they taint the session and arrive wrapped.
 
 ## Residual risks (not hidden)
 
@@ -83,6 +99,17 @@ Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phase 3).
 - **Summon race:** until Phase 6 names the target chat, another chat that starts a turn within
   60 s of a summon can take the context (and the grant; the daemon still checks tab and field).
   The agent's terminal can also call `/context/take` itself (same uid).
+- **Reading the active tab needs no prompt.** `browser_get_page` is `low`, so Reika can read the
+  Zen tab in front whenever she decides to (Suzu, 2026-12-09: every container readable). The
+  daemon rate-limits reads and the badge flashes; sensitive fields are never read.
+- **What she reads can leave without a prompt** through these channels (corrected after the
+  Phases 3+4 review, I1):
+  - a granted `browser_put_draft` into that page (see reika-desktopd README, M2);
+  - `web_search` queries (`low`, not URL-checked) going out through SearXNG;
+  - `web_extract` of URLs already "seen". Every link on a page read by `browser_get_page` becomes
+    seen, so a page can encode bits in which of its links she fetches.
+
+  Everything else that sends data out needs approval in a tainted session.
 - **Multimodal tool results** (image parts) are wrapped as JSON text; no such tool is enabled now.
 
 ## Verify
@@ -99,6 +126,7 @@ journalctl --no-pager -n 200 -u hermes-agent | grep -i reika   # no load errors
 # 3. Live behaviour (API, `fast`): ask for a web search and a summary → zero approval prompts.
 #    Then, in the same chat, ask her to write a file in her workspace → one prompt naming
 #    "outside content".
+#    Phase 4: with a page open in Zen, ask "what is this page about?" → browser_get_page, no prompt.
 
 # 4. No standing allowlist after a rebuild
 grep -A2 command_allowlist /var/lib/hermes/.hermes/config.yaml   # command_allowlist: []

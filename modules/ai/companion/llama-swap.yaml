@@ -1,28 +1,87 @@
 # llama-swap config — GPU variant (daily driver). An OpenAI-compatible proxy that loads/unloads
 # llama-server on demand by the request's `model` field. Mounted into the container at
-# /app/config.yaml (via the NVMe symlink /home/suzu/ai-models/llama-swap/active.yaml — see below).
+# /app/config.yaml (via the NVMe symlink /home/suzu/ai-models/llama-swap/active.yaml).
 #
-#   chat = the VL MoE (brain + eyes) on the GPU.
+# Engine: llama-swap v279 / llama.cpp b13024, pinned BY DIGEST in docker-compose.yml.
 #
-# GAMING / GPU-FREE without resetting her conversation: OLV *always* requests model `chat`. To move
-# her to CPU (freeing the GPU for a game or image generation) we DON'T touch OLV — we swap which
-# config the `chat` name resolves to. `companion-ctl gpu-free` repoints the active.yaml symlink to
-# llama-swap-cpu.yaml (where `chat` = a text-only MoE on CPU) and restarts ONLY llama-swap; OLV
-# keeps its process + in-memory conversation and its next request transparently hits the CPU model.
-# `companion-ctl gpu-back` repoints to this file. The symlink resets to GPU on nixos activation
-# (tmpfiles L+ in modules/ai/companion-host.nix). Manual full unload (she sleeps): POST
-# /api/models/unload.
+# FLAG NOTES for b13024 (all verified against the running binary — see docs/companion/VERIFIED.md):
+#   * `--no-mmap` was REMOVED (`error: invalid argument`). Its replacement is `-lm/--load-mode`,
+#     whose default `auto` already means mmap. We want mmap: b13024 also adds `-lzm/--lazy-mode`
+#     (default `auto`), which reads tensors >4 GiB — per-layer / n-gram embedding tables — from
+#     disk on demand instead of keeping them resident. Qwen4's 20B n-gram table depends on this.
+#   * `--parallel` now defaults to -1 (auto), so the slot count — and hence the per-slot context —
+#     is non-deterministic. Pin `--parallel 1` or Hermes' 64k floor can be silently undercut.
+#   * `--jinja` is already the default; kept explicit so a future default flip cannot bite us.
+#   * DO NOT set `-ngl` or `--n-cpu-moe` on `deep`. Pinning `-ngl` DISABLES llama.cpp's auto-fitter
+#     ("n_gpu_layers already set by user to 999, abort") and it then overcommits VRAM by ~5.8 GiB,
+#     spilling to host memory instead of failing loudly. Unpinned, the fitter re-decides the split
+#     at EVERY load against whatever VRAM is actually free — which is what a workstation needs.
+#   * `--fit-target` is the margin the fitter must leave free. Its default of 1024 MiB is tuned for
+#     a dedicated inference host and leaves this desktop only ~1.2 GiB. 6144 costs ~12% of
+#     generation speed (28.4 -> 25.0 tok/s) and leaves ~6.3 GiB for the compositor, browser and
+#     video decode. See the measured curve in VERIFIED.md.
 
-healthCheckTimeout: 600   # a 30B MoE (+ mmproj) loading from NVMe can take a while
+healthCheckTimeout: 600   # a 30B+ MoE loading from NVMe can take a while
 
 models:
-  "chat":                 # daily driver — VL MoE on the GPU (our tuned flags)
+  # ---- deep: the agentic brain, on the GPU, loaded on demand --------------------------------
+  "deep":
+    cmd: >
+      /app/llama-server
+      -m /models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      --mmproj /models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-Q8_0.gguf
+      --host 127.0.0.1 --port ${PORT}
+      --fit-target 6144 --parallel 1 -c 65536 -fa on
+      --threads 16 -b 2048 -ub 2048 --jinja
+    ttl: 600                # unload after 10 min idle, handing the GPU back
+
+  # ---- fast: CPU-only, resident. Qwen3.5-4B won the Gate 1 battery 9/10 (twice, identically);
+  #      Nemotron Bolt E4B 8/10, Agents-A1-4B 7/10. See docs/companion/LOG.md. The two runners-up
+  #      are kept below so the battery can be re-run against them after any engine or model bump.
+  "fast":
+    cmd: >
+      /app/llama-server -m /models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf
+      --host 127.0.0.1 --port ${PORT}
+      -ngl 0 --parallel 1 -c 65536 --threads 16 --jinja
+    ttl: 0
+
+  "fast-agents":
+    cmd: >
+      /app/llama-server -m /models/agents-a1-4b/Agents-A1-4B-Q4_K_M.gguf
+      --host 127.0.0.1 --port ${PORT}
+      -ngl 0 --parallel 1 -c 65536 --threads 16 --jinja
+    ttl: 0
+
+  "fast-bolt":
+    cmd: >
+      /app/llama-server -m /models/nemotron-3.5-bolt-e4b/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf
+      --host 127.0.0.1 --port ${PORT}
+      -ngl 0 --parallel 1 -c 65536 --threads 16 --jinja
+    ttl: 0
+
+  # ---- chat: the OUTGOING companion (OLV). Retired in Phase 7; kept so Reika keeps working. --
+  "chat":
     cmd: >
       /app/llama-server
       -m /models/qwen3-vl-30b-a3b-abliterated/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated.i1-Q4_K_M.gguf
       --mmproj /models/qwen3-vl-30b-a3b-abliterated/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated.mmproj-f16.gguf
       --image-min-tokens 1024
       --host 127.0.0.1 --port ${PORT}
-      -ngl 999 --n-cpu-moe 30 --no-mmap -c 32768 -fa on -ctk q8_0 -ctv q8_0
+      -ngl 999 --n-cpu-moe 30 --parallel 1 -c 32768 -fa on -ctk q8_0 -ctv q8_0
       --threads 16 -b 2048 -ub 2048 --jinja
-    ttl: 0                # never auto-unload the daily driver
+    ttl: 0
+
+# Residency. `persistent: true` on the CPU group is the whole guarantee: loading a GPU model can
+# never unload the resident one. Verified in llama-swap's own source — internal/router/group.go
+# only adds a model to the unload list when its group is NOT persistent.
+groups:
+  cpu:
+    persistent: true      # nothing may evict the CPU-resident model
+    exclusive: false      # and loading it evicts nothing either
+    swap: true            # but only one candidate at a time while we are still choosing
+    members: ["fast", "fast-agents", "fast-bolt"]
+  gpu:
+    persistent: false
+    exclusive: false      # loading a GPU model must not touch the cpu group
+    swap: true            # deep and chat take turns on the one GPU
+    members: ["deep", "chat"]

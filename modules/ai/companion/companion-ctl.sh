@@ -74,6 +74,8 @@ case "${1:-}" in
                  if [ -e "$f" ]; then niri msg action power-on-monitors; rm -f "$f"
                  else niri msg action power-off-monitors; : > "$f"; fi ;;
   gpu-free)      notify "🎮 GPU freed" "Moving Reika to CPU (keeping her conversation)…"
+                 # Swaps to llama-swap-cpu.yaml: `deep` disappears, `chat` resolves to the CPU MoE,
+                 # and `fast` is unchanged (it is CPU-resident in both configs).
                  swap_llama "$cfg_cpu"
                  notify "🎮 GPU freed" "Reika on CPU (no vision). GPU free for a game or image gen." ;;
   gpu-back)      notify "Reika" "Bringing her back to the GPU…"

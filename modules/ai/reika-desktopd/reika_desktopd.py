@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""reika-desktopd — the only component that touches Suzu's desktop session (spec §3, Phase 3).
+"""reika-desktopd — the only component that touches Suzu's desktop session (spec §3, Phases 3-4).
 
 Runs as Suzu (systemd user unit). Serves HTTP on a Unix socket; the caller's role comes from the
 kernel (SO_PEERCRED), not from a token (Suzu, 2026-12-08):
@@ -8,6 +8,10 @@ kernel (SO_PEERCRED), not from a token (Suzu, 2026-12-08):
   uid == the hermes user       → "hermes"  POST /context/take, /screen/capture,
                                                 /browser/get_page, /browser/get_draft, /browser/put_draft
   anyone else                  → 403
+
+A second socket (/run/reika/extension.sock, 0600, Suzu's uid only) carries the link to the Zen
+extension (Phase 4, Suzu 2026-12-09: native messaging). Zen starts the extension's native host as
+Suzu; the host connects there and relays JSON lines. The hermes side never reaches that socket.
 
 The hermes side is reachable by anything running as `hermes`, including the agent's own terminal.
 So this daemon enforces every sensitive decision itself:
@@ -51,31 +55,232 @@ CAPTURE_MIN_GAP = 30.0
 CAPTURE_DENY_COOLDOWN = 120.0
 REQUEST_TIMEOUT = 10.0
 MAX_CONNECTIONS = 16
+# Extension link (Phase 4)
+EXT_LINE_CAP = 2 * 1024 * 1024
+PAGE_CHARS = 24000
+EXT_TIMEOUTS = {"snapshot": 1.5, "getPage": 15.0, "getDraft": 3.0, "putDraft": 5.0}
+# Hermes-side reads (get_page/get_draft): one at a time, at least this far apart (review H1/L1):
+# anything running as `hermes` can call them, so they must not become a live feed of Suzu's
+# browser, nor crowd out the snapshot a summon needs.
+READ_MIN_GAP = 3.0
 
 
 # ---------------------------------------------------------------------------------------------
-# Browser extension seam (Phase 4). Phase 3 ships no extension; tests inject a fake.
+# Browser extension (Phase 4). `Extension` is the interface and the "not connected" default;
+# `ExtensionBridge` is the live link. Tests inject fakes.
 # ---------------------------------------------------------------------------------------------
 
 class ExtensionUnavailable(RuntimeError):
-    pass
+    """No extension connected, or it did not answer in time → 503."""
+
+
+class ExtensionRefused(RuntimeError):
+    """The extension answered with an error (not a web page, field gone, refused) → 409."""
 
 
 class Extension:
-    """Phase 4 replaces this with the WebSocket bridge to the Zen extension."""
+    def connected(self) -> bool:
+        return False
 
     def snapshot(self) -> Optional[dict[str, Any]]:
-        """{"tab_id", "field_id", "url", "title", "draft"} for the focused tab/field, or None."""
+        """{"tab_id", "field_id", "url", "title", "draft"} for the active tab and its focused
+        text field (field_id/draft None when no text field is focused), or None."""
         return None
 
-    def get_page(self, tab_id: Any) -> dict[str, Any]:
-        raise ExtensionUnavailable("browser extension not connected (Phase 4)")
+    def get_page(self) -> dict[str, Any]:
+        """Readable text of the ACTIVE tab. There is no way to name another tab."""
+        raise ExtensionUnavailable("Zen extension not connected")
 
-    def get_draft(self, tab_id: Any, field_id: Any) -> dict[str, Any]:
-        raise ExtensionUnavailable("browser extension not connected (Phase 4)")
+    def get_draft(self) -> dict[str, Any]:
+        """Text of the focused text field in the active tab."""
+        raise ExtensionUnavailable("Zen extension not connected")
 
     def put_draft(self, tab_id: Any, field_id: Any, text: str) -> dict[str, Any]:
-        raise ExtensionUnavailable("browser extension not connected (Phase 4)")
+        raise ExtensionUnavailable("Zen extension not connected")
+
+
+def _hangup(conn: socket.socket) -> None:
+    """shutdown() before close(): a makefile() reader keeps the fd open past a plain close()."""
+    for fn in (lambda: conn.shutdown(socket.SHUT_RDWR), conn.close):
+        try:
+            fn()
+        except OSError:
+            pass
+
+
+def _str(v: Any, cap: int) -> Optional[str]:
+    return v[:cap] if isinstance(v, str) else None
+
+
+class ExtensionBridge(Extension):
+    """The live link to the Zen extension. Its native host (started by Zen, as Suzu) connects to
+    a socket only Suzu can open (0600 + SO_PEERCRED uid check); one JSON object per line.
+    The newest connection wins (a Zen restart replaces the old one). The extension is on Suzu's
+    side; what it returns is still page content and is treated as untrusted by reika-guard."""
+
+    def __init__(self, path: str, owner_uid: int) -> None:
+        self.path = path
+        self.owner_uid = owner_uid
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._conn: Optional[socket.socket] = None
+        self._hello: Optional[dict[str, Any]] = None
+        self._pending: dict[int, tuple[threading.Event, list]] = {}
+        self._next_id = 0
+
+    # -- listener -----------------------------------------------------------------------------
+    def listen(self) -> socket.socket:
+        if os.path.exists(self.path):
+            if not stat.S_ISSOCK(os.lstat(self.path).st_mode):
+                raise SystemExit(f"{self.path} exists and is not a socket")
+            os.unlink(self.path)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)  # 0600 from the start: the hermes group must never connect
+        try:
+            s.bind(self.path)
+        finally:
+            os.umask(old)
+        os.chmod(self.path, 0o600)
+        s.listen(4)
+        return s
+
+    def serve_forever(self, lsock: socket.socket) -> None:
+        while True:
+            try:
+                conn, _ = lsock.accept()
+            except OSError as err:
+                log.warning("extension accept failed: %s", err)
+                time.sleep(0.5)
+                continue
+            try:
+                uid = peer_uid(conn)
+            except OSError:
+                uid = -1
+            if uid != self.owner_uid:
+                log.warning("extension socket: refused uid %d", uid)
+                conn.close()
+                continue
+            self._attach(conn)
+            threading.Thread(target=self._reader, args=(conn,), daemon=True).start()
+
+    def _attach(self, conn: socket.socket) -> None:
+        # Writes to a stalled host must not hang a request forever.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0))
+        with self._lock:
+            old, self._conn, self._hello = self._conn, conn, None
+            self._fail_pending("the Zen extension reconnected")
+        if old is not None:
+            log.warning("a new extension host connection replaces the previous one (Zen restarted, or a "
+                        "second Zen instance/profile is running)")
+        if old is not None:
+            _hangup(old)  # its reader thread then exits and closes it
+        log.info("Zen extension host connected")
+
+    def _fail_pending(self, why: str) -> None:  # caller holds self._lock
+        for ev, slot in self._pending.values():
+            slot.append({"_unavailable": why})
+            ev.set()
+        self._pending.clear()
+
+    def _reader(self, conn: socket.socket) -> None:
+        f = conn.makefile("rb")
+        try:
+            while True:
+                line = f.readline(EXT_LINE_CAP + 1)
+                if not line or len(line) > EXT_LINE_CAP:
+                    break
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if isinstance(msg.get("id"), int):
+                    with self._lock:
+                        waiter = self._pending.pop(msg["id"], None) if self._conn is conn else None
+                    if waiter is not None:
+                        waiter[1].append(msg)
+                        waiter[0].set()
+                elif msg.get("type") == "hello":
+                    with self._lock:
+                        if self._conn is conn:
+                            self._hello = {"version": _str(msg.get("version"), 32)}
+                    log.info("Zen extension says hello (version %s)", _str(msg.get("version"), 32))
+        except OSError:
+            pass
+        finally:
+            with self._lock:
+                if self._conn is conn:
+                    self._conn, self._hello = None, None
+                    self._fail_pending("the Zen extension disconnected")
+            _hangup(conn)
+            log.info("Zen extension host disconnected")
+
+    # -- requests -----------------------------------------------------------------------------
+    def connected(self) -> bool:
+        with self._lock:
+            return self._conn is not None and self._hello is not None
+
+    def call(self, method: str, params: dict[str, Any]) -> Any:
+        ev, slot = threading.Event(), []
+        with self._lock:
+            conn = self._conn
+            if conn is None or self._hello is None:
+                raise ExtensionUnavailable("Zen extension not connected")
+            self._next_id += 1
+            rid = self._next_id
+            self._pending[rid] = (ev, slot)
+        raw = json.dumps({"id": rid, "method": method, "params": params}).encode() + b"\n"
+        try:
+            with self._send_lock:
+                conn.sendall(raw)
+        except OSError as err:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise ExtensionUnavailable(f"Zen extension link failed: {err}") from err
+        if not ev.wait(EXT_TIMEOUTS.get(method, 5.0)):
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise ExtensionUnavailable(f"Zen extension did not answer {method} in time")
+        msg = slot[0]
+        if "_unavailable" in msg:
+            raise ExtensionUnavailable(msg["_unavailable"])
+        if "error" in msg:
+            raise ExtensionRefused(str(msg["error"])[:300])
+        return msg.get("result")
+
+    def snapshot(self) -> Optional[dict[str, Any]]:
+        try:
+            r = self.call("snapshot", {})
+        except (ExtensionUnavailable, ExtensionRefused) as err:
+            log.info("extension snapshot: %s", err)
+            return None
+        if not isinstance(r, dict) or not isinstance(r.get("tab_id"), int):
+            return None
+        return {"tab_id": r["tab_id"], "field_id": _str(r.get("field_id"), 64), "url": _str(r.get("url"), 4096),
+                "title": _str(r.get("title"), 1024), "draft": _str(r.get("draft"), SELECTION_CAP),
+                "focused": r.get("focused") is True}
+
+    def get_page(self) -> dict[str, Any]:
+        r = self.call("getPage", {"max_chars": PAGE_CHARS})
+        if not isinstance(r, dict):
+            raise ExtensionRefused("the page could not be read")
+        return {"url": _str(r.get("url"), 4096), "title": _str(r.get("title"), 1024),
+                "byline": _str(r.get("byline"), 512), "text": _str(r.get("text"), PAGE_CHARS) or "",
+                "truncated": bool(r.get("truncated"))}
+
+    def get_draft(self) -> dict[str, Any]:
+        r = self.call("getDraft", {})
+        if not isinstance(r, dict):
+            raise ExtensionRefused("the draft could not be read")
+        return {"found": bool(r.get("found")), "text": _str(r.get("text"), SELECTION_CAP) or "",
+                "kind": _str(r.get("kind"), 16), "url": _str(r.get("url"), 4096), "title": _str(r.get("title"), 1024)}
+
+    def put_draft(self, tab_id: Any, field_id: Any, text: str) -> dict[str, Any]:
+        r = self.call("putDraft", {"tab_id": tab_id, "field_id": field_id, "text": text})
+        if not isinstance(r, dict) or r.get("ok") is not True:
+            raise ExtensionRefused("the extension did not confirm the write")
+        return {"ok": True, "message": _str(r.get("message"), 300) or "Put the new text in the box."}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -172,6 +377,9 @@ class Daemon:
     capture_dir: str = "/run/reika/captures"
     capture_gid: int = -1
     grant_actions: frozenset[str] = frozenset({"refine", "rewrite"})
+    # Page/draft are captured at summon only when the focused window is one of these (Zen).
+    # None = no check (tests). main() sets it from REIKA_BROWSER_APP_IDS.
+    browser_app_ids: Optional[frozenset[str]] = None
     extension: Extension = field(default_factory=Extension)
     clock: Callable[[], float] = time.monotonic
     # replaceable desktop access
@@ -186,6 +394,8 @@ class Daemon:
         self._held: Optional[Held] = None
         self._grant: Optional[GrantRec] = None
         self._next_capture_at = float("-inf")
+        self._read_lock = threading.Lock()
+        self._next_read_at = float("-inf")
 
     # -- roles ------------------------------------------------------------------------------
     def role_of(self, uid: int) -> Optional[str]:
@@ -201,15 +411,22 @@ class Daemon:
         ctx: dict[str, Any] = {"captured_at": time.time()}
         if action:
             ctx["action"] = action
-        if (w := self.get_window()) is not None:
+        w = self.get_window()
+        if w is not None:
             ctx["window"] = w
         if (sel := self.get_selection()) is not None:
             ctx["selection"] = sel
         snap = None
+        # Only what Suzu is looking at: no page when another app is focused.
+        browser_focused = self.browser_app_ids is None or (w is not None and w.get("app_id") in self.browser_app_ids)
         try:
-            snap = self.extension.snapshot()
+            snap = self.extension.snapshot() if browser_focused else None
         except Exception as err:  # the extension must never break a summon
             log.warning("extension snapshot failed: %s", err)
+        if isinstance(snap, dict) and snap.get("focused") is not True:
+            # The extension's tab is not in the focused Zen window (e.g. Suzu is in a private
+            # window, which the extension cannot see): it is not what Suzu is looking at (review M3).
+            snap = None
         if isinstance(snap, dict):
             ctx["page"] = {"url": snap.get("url"), "title": snap.get("title")}
             if isinstance(snap.get("draft"), str):
@@ -253,11 +470,24 @@ class Daemon:
             out["grant"] = {"id": g.id, "expires_in": round(g.expires_at - self.clock(), 1)}
         return out
 
-    def get_page(self, body: dict[str, Any]) -> dict[str, Any]:
-        return self.extension.get_page(body.get("tab_id"))
+    def _read(self, fn: Callable[[], dict[str, Any]]) -> tuple[int, dict[str, Any]]:
+        if not self._read_lock.acquire(blocking=False):
+            return 429, {"error": "another browser read is in progress"}
+        try:
+            wait = self._next_read_at - self.clock()
+            if wait > 0:
+                return 429, {"error": f"too soon after the last browser read; retry in {int(wait) + 1} s"}
+            self._next_read_at = self.clock() + READ_MIN_GAP
+            return 200, fn()
+        finally:
+            self._read_lock.release()
 
-    def get_draft(self, body: dict[str, Any]) -> dict[str, Any]:
-        return self.extension.get_draft(body.get("tab_id"), body.get("field_id"))
+    def get_page(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        # Active tab only; caller-supplied tab ids are ignored (no reading background tabs).
+        return self._read(self.extension.get_page)
+
+    def get_draft(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return self._read(self.extension.get_draft)
 
     def put_draft(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Replace the draft — only with a live grant, and only if the extension reports that the
@@ -298,6 +528,9 @@ class Daemon:
             return False, "different turn"
         if not isinstance(now, dict):
             return False, "cannot see the focused tab"
+        if now.get("focused") is not True:
+            # e.g. Suzu switched to a private window after the summon (review M3, put side)
+            return False, "Zen window not focused"
         if now.get("tab_id") != g.tab_id:
             return False, "different tab"
         if now.get("field_id") != g.field_id:
@@ -363,13 +596,13 @@ class Daemon:
         def ok(fn):
             return lambda b: (200, fn(b))
         return {
-            "/status": ("suzu", lambda b: (200, {"ok": True, "extension": self.extension.snapshot() is not None})),
+            "/status": ("suzu", lambda b: (200, {"ok": True, "extension": self.extension.connected()})),
             "/summon": ("suzu", ok(self.summon)),
             "/screen/user_capture": ("suzu", ok(self.user_capture)),
             "/context/take": ("hermes", ok(self.take_context)),
             "/screen/capture": ("hermes", self.agent_capture),
-            "/browser/get_page": ("hermes", ok(self.get_page)),
-            "/browser/get_draft": ("hermes", ok(self.get_draft)),
+            "/browser/get_page": ("hermes", self.get_page),
+            "/browser/get_draft": ("hermes", self.get_draft),
             "/browser/put_draft": ("hermes", self.put_draft),
         }
 
@@ -388,6 +621,8 @@ class Daemon:
             return fn(body)
         except ExtensionUnavailable as err:
             return 503, {"error": str(err)}
+        except ExtensionRefused as err:
+            return 409, {"error": str(err)}
         except RuntimeError as err:
             return 500, {"error": str(err)}
 
@@ -505,17 +740,24 @@ def main() -> None:
     hermes_uid = pwd.getpwnam(hermes_user).pw_uid
     gid = grp.getgrnam(os.environ.get("REIKA_HERMES_GROUP", hermes_user)).gr_gid
     actions = frozenset(a for a in os.environ.get("REIKA_GRANT_ACTIONS", "refine,rewrite").split(",") if a)
+    browsers = frozenset(a for a in os.environ.get("REIKA_BROWSER_APP_IDS", "zen-beta,zen").split(",") if a)
+    ext_path = os.environ.get("REIKA_EXTENSION_SOCKET", "/run/reika/extension.sock")
+    bridge = ExtensionBridge(ext_path, os.getuid())
+    ext_sock = bridge.listen()
+    threading.Thread(target=bridge.serve_forever, args=(ext_sock,), daemon=True, name="extension").start()
     d = Daemon(hermes_uid=hermes_uid, capture_dir=os.environ.get("REIKA_CAPTURE_DIR", "/run/reika/captures"),
-               capture_gid=gid, grant_actions=actions)
+               capture_gid=gid, grant_actions=actions, browser_app_ids=browsers, extension=bridge)
     srv = make_server(d, sock_path, gid)
-    log.info("listening on %s (suzu uid %d, hermes uid %d)", sock_path, d.suzu_uid, hermes_uid)
+    log.info("listening on %s (suzu uid %d, hermes uid %d); extension link on %s", sock_path, d.suzu_uid,
+             hermes_uid, ext_path)
     try:
         srv.serve_forever()
     finally:
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
+        for p in (sock_path, ext_path):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

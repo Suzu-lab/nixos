@@ -26,7 +26,12 @@ services:
   # conversation. The symlink lives on the NVMe and resets to GPU on nixos activation (tmpfiles L+
   # in companion-host.nix).
   llama-swap:
-    image: ghcr.io/mostlygeek/llama-swap:vulkan   # bundles /app/llama-server (llama.cpp) + libs
+    # Pinned by DIGEST, not tag. `:vulkan` is a moving nightly tag, and upstream stopped publishing
+    # versioned `vNNN-vulkan-bNNNN` tags at v182 (whose llama.cpp b7653 is OLDER than what we ran),
+    # so a digest is the only way to pin a current build. Bumped 2026-12-06 from llama.cpp b9879
+    # (2026-07-06) to b13024: Qwen4's `qwen4exp` architecture does not exist before b13024.
+    # To bump: docker pull ghcr.io/mostlygeek/llama-swap:vulkan && docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/mostlygeek/llama-swap:vulkan
+    image: ghcr.io/mostlygeek/llama-swap:vulkan@sha256:8680b27fc64451cdae708bf35cdc54f9a4b16754a1d82367767564351e6c796c
     restart: unless-stopped
     devices:
       - /dev/dri:/dev/dri              # RADV Vulkan GPU access (no ROCm on host)
@@ -48,7 +53,9 @@ services:
   # instance's JSON API by service name; SearXNG fans out to public engines. See
   # searxng-settings.yml (json format on, limiter off).
   searxng:
-    image: searxng/searxng:latest
+    # Pinned by digest (2026-12-08): 2026.12.6+410179429. Bump only as its own step and re-run the engine
+    # tests in docs/companion/LOG.md (Gate 2): engines break as sites change, and defaults move.
+    image: searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
     restart: unless-stopped
     volumes:
       # sops-nix renders settings.yml with the secret injected (repo file is a @SECRET_KEY@ template);

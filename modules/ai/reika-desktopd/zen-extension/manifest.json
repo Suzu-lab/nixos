@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "name": "Reika for Zen",
+  "short_name": "Reika",
+  "version": "0.1.0",
+  "description": "Lets Reika read the page and the comment box you are in, when you ask her. Talks only to reika-desktopd on this PC, through native messaging. Never clicks, types or submits.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "reika-desktopd@yosai.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": ["nativeMessaging", "tabs", "scripting", "<all_urls>"],
+  "background": { "scripts": ["background.js"], "persistent": true },
+  "browser_action": { "default_title": "Reika", "default_popup": "popup.html" }
+}
