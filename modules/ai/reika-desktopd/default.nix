@@ -95,24 +95,38 @@ let
     }
   );
 
-  # Suzu's client for the summon side. Phase 6 binds it to keys and OpenDeck.
+  # `reika-ctl`, the one CLI behind the niri keys, the OpenDeck and the cockpit:
+  #   - reika_ctl.py: summon and quick actions (daemon socket + the desktop backend's /api/ws with the
+  #     app's own session token), gaming mode (llama-swap's config symlink + container restart);
+  #   - system-controls.sh: volume, mic gain, brightness, displays. Not Reika's; see its header.
+  systemControls = pkgs.writeShellApplication {
+    name = "reika-ctl-system-controls";
+    runtimeInputs = [
+      config.programs.niri.package
+      pkgs.wireplumber # wpctl
+      pkgs.coreutils
+    ];
+    text = builtins.readFile ./system-controls.sh;
+  };
+  llamaConfigs = "/home/${username}/nixos/modules/ai/companion"; # live files, as in companion-host.nix
+  ctlPython = python.withPackages (p: [ p.websockets ]);
   reika-ctl = pkgs.writeShellApplication {
     name = "reika-ctl";
-    runtimeInputs = [ pkgs.curl ];
+    runtimeInputs = [
+      config.programs.niri.package
+      pkgs.libnotify
+      pkgs.wl-clipboard # polish: the finished text goes to the clipboard (Phase 6 review M2)
+      config.virtualisation.docker.package # gpu-free/gpu-back restart llama-swap
+    ];
     text = ''
-      sock=''${REIKA_DESKTOPD_SOCKET:-${cfg.socket}}
-      post() { curl --silent --show-error --fail-with-body --max-time 90 --unix-socket "$sock" \
-                 -H 'Content-Type: application/json' -d "$2" "http://reika$1"; echo; }
       case "''${1:-}" in
-        summon)  if [ "''${2:-}" = "--action" ] && [ -n "''${3:-}" ]; then
-                   case "$3" in *[!a-z0-9-]*) echo "reika-ctl: action must be [a-z0-9-]" >&2; exit 2 ;; esac
-                   post /summon "{\"action\": \"$3\"}"
-                 else post /summon '{}'; fi ;;
-        capture) if [ "''${2:-}" = "--region" ]; then post /screen/user_capture '{"region": true}'
-                 else post /screen/user_capture '{}'; fi ;;
-        status)  post /status '{}' ;;
-        *) echo "usage: reika-ctl summon [--action <skill>] | capture [--region] | status" >&2; exit 2 ;;
+        volume | mic-gain | brightness | displays-toggle) exec ${lib.getExe systemControls} "$@" ;;
       esac
+      export REIKA_LLAMA_ACTIVE="${config.suzu.ai.companionHost.dataDir}/llama-swap/active.yaml"
+      export REIKA_LLAMA_GPU_CONFIG="${llamaConfigs}/llama-swap.yaml"
+      export REIKA_LLAMA_CPU_CONFIG="${llamaConfigs}/llama-swap-cpu.yaml"
+      export REIKA_DESKTOPD_SOCKET="''${REIKA_DESKTOPD_SOCKET:-${cfg.socket}}"
+      exec ${ctlPython.interpreter} -I ${./reika_ctl.py} "$@"
     '';
   };
 in
@@ -170,6 +184,7 @@ in
         pkgs.grim
         pkgs.slurp
         pkgs.zenity
+        pkgs.libnotify # write-back outcome notifications (Phase 6)
       ];
       environment = {
         REIKA_DESKTOPD_SOCKET = cfg.socket;
@@ -177,8 +192,8 @@ in
         REIKA_HERMES_USER = hermesUser;
         REIKA_HERMES_GROUP = hermesGroup;
         # Summon actions that end in a draft replacement get a one-call grant (spec "Summon grant").
-        # Phase 6 names the real skills.
-        REIKA_GRANT_ACTIONS = "refine,rewrite";
+        # Action ids are reika_ctl.py's ACTIONS; only `refine` (comment-refine) writes back.
+        REIKA_GRANT_ACTIONS = "refine";
         REIKA_EXTENSION_SOCKET = cfg.extensionSocket;
         # Page and draft are captured at summon only while Zen is the focused window (niri app_id).
         REIKA_BROWSER_APP_IDS = "zen-beta,zen";

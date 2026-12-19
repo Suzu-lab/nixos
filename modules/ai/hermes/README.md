@@ -104,10 +104,42 @@ module's `environment`, so it lands in `.env`). `web.search_backend: searxng`.
 
 - **Gotcha:** with no backend configured, Hermes falls back to a keyless tier of public cloud endpoints (Exa,
   Parallel, Keenable, Firecrawl), on by default. `web.keyless_fallback` and `web.keyless_rescue` are off here.
-- SearXNG is search-only, so `web_extract` has no provider and fails with "No web extract provider
-  configured". Page fetching comes with Phase 3's URL-egress work.
+- **`web_extract` is local** (Phase 6, 2026-12-10): our own plugin `reika-extract/` registers the backend
+  `reika-local` (`web.extract_backend`). It fetches the page and returns readable text: no JavaScript, no cloud,
+  **no Firecrawl or Docker stack** (Hermes lets a plugin register an extract provider; VERIFIED.md "Phase 6").
+  Pages that need JavaScript return an error pointing to `browser_exec`. reika-guard's exact-URL rule applies:
+  URLs from search results read without a prompt. Details and verify steps: `reika-extract/README.md`.
 - Which engines answer from this box, and why Google/DuckDuckGo/Startpage don't, is documented in
   `modules/ai/companion/searxng-settings.yml`.
+
+## Skills and vision (Phase 6)
+
+- `skills/`: Reika's five quick-action skills, adapted from Clawd's (`clawd-desktop-buddy@21248d9b`, MIT;
+  see `docs/companion/CREDITS.md`): `comment-refine`, `writing-polish`, `web-research`, `build-triage`,
+  `file-organizer`. They're loaded read-only from the store via `skills.external_dirs`, and each one is
+  also a `/skill-name` command. `reika-ctl` dispatches them for the quick actions
+  (`../reika-desktopd/README.md`).
+- Writing skills return the finished text inside `<result></result>`, with at most one short note after it,
+  and answer in the draft's language (pt-BR or English).
+- `build-triage` and `file-organizer` run as the `hermes` user, so they only work in her granted folders.
+  Today that's only `/var/lib/hermes/workspace`. Each skill says so and stops outside them. Granting a folder means
+  updating `REIKA_GUARD_WORKSPACE` *and* these two skills' "Folders" line.
+- **Vision (Suzu, 2026-12-12): a `deep` chat sees images natively; a `fast` chat gets them described by `deep`.**
+  Three settings, all needed (VERIFIED.md Phase 6):
+  - `auxiliary.vision` → llama-swap/`deep` (timeout 180 s, `deep` loads on demand). Hermes decides at chat
+    creation, from the *default* model (`fast`), whether `vision_analyze` exists (`tools/vision_tools.py:953-959`;
+    the chat's model is bound later, `agent/turn_context.py:616`). Without an aux backend `deep` chats lost the tool
+    and Reika answered without seeing (2026-12-12 test).
+  - `agent.image_input_mode = "native"`: in `auto`, an explicit aux backend forces the text detour for every chat
+    (`agent/image_routing.py:413-417`).
+  - `providers.llama-swap.models.<m>.supports_vision`: `deep` true, `fast` false. At call time the chat is bound, so
+    `deep` gets the image inside the tool result (llama-server accepts that: 18 s, tested) and `fast` falls back to
+    the aux description.
+  - Composer pastes go natively to the chat model. `fast` therefore loads an mmproj (`llama-swap.yaml`, CPU only) as
+    a safety net: without it llama-server's 500 "image input is not supported" is not in Hermes' strip-and-retry
+    list and the image would wedge the chat. A 4K paste costs `fast` ~28 s to encode.
+  `reika-ctl` starts `look`/`look-region` (like `research`) on `deep`. A Mod+A capture reaches Reika as a path under
+  `/run/reika/captures/` in the summon block; she opens it with `vision_analyze`.
 
 ## Pet
 
@@ -174,6 +206,17 @@ The host CLI shares the service's state (in a fresh login shell):
     echo $HERMES_HOME                                    # /var/lib/hermes/.hermes
     hermes doctor
     test ! -e ~/.hermes && echo "no second HERMES_HOME"
+
+Phase 6 skills and vision (after the switch):
+
+    hermes skills list | grep -E 'comment-refine|writing-polish|web-research|build-triage|file-organizer'
+    grep -A4 '  vision:' /var/lib/hermes/.hermes/config.yaml        # provider llama-swap, model deep
+    grep -A1 '^agent:' /var/lib/hermes/.hermes/config.yaml          # image_input_mode: native
+    grep -B1 -A1 supports_vision /var/lib/hermes/.hermes/config.yaml  # deep true, fast false
+    curl -s http://127.0.0.1:8080/upstream/fast/props | grep -o '"vision":[a-z]*'   # true (mmproj safety net)
+    # Mod+A: a new chat opens ON deep; agent.log: every `API call #n: model=deep`, no
+    # `check_vision_requirements returned False`, `vision_analyze: native fast path`, and NO
+    # `Processing image with vision model` (that would be the aux text detour).
 
 Model endpoint reachable from the service:
 

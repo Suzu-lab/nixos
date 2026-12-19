@@ -6,12 +6,6 @@
     onlyoffice-update = prev.callPackage ../pkgs/onlyoffice-update { };
   })
 
-  # Custom multi-surface Electron client for the local AI companion (VRM avatar + prompt).
-  # Exposed as pkgs.companion-client, providing the `companion` binary.
-  (final: prev: {
-    companion-client = prev.callPackage ../pkgs/companion-client { };
-  })
-
   # OpenDeck (stream deck software for the Ajazz AKP03E), built natively from Azelphur's fork's
   # package (vendored into pkgs/opendeck with the Deno-deps hash re-pinned for our nixpkgs deno).
   (final: prev: {
@@ -28,6 +22,7 @@
         "--enable-features=WaylandWindowDecorations"
         "--enable-features=VaapiVideoDecoder"
         "--ignore-gpu-blocklist"
+        "--passweord-store-basic"
       ];
     };
   })

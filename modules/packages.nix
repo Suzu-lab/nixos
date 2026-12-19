@@ -24,12 +24,11 @@
     gpu-screen-recorder # For screen recording using the Noctalia-shell plugin
     htop
     inetutils
-    logiops # Software for managing the Logitech mouse
     nixfmt
+    openssl
     polkit
     polkit_gnome
-    # qt6ct removed 2026-08-03: Qt now uses the qgtk3 platform theme and follows the GTK theme,
-    # so there is no separate Qt theme left to configure.
+    sops
     tree
     usbutils
     wget
@@ -65,6 +64,9 @@
       # Shell for running python
       conda
 
+      # Linux port of the community version of Path of Building (PoE build planner)
+      rusty-path-of-building
+
       #################################################################
       # Utilities and backends
       #################################################################
@@ -77,6 +79,10 @@
       pavucontrol
       unrar
       yt-dlp
+      ytdl-sub
+      ffmpeg
+      deno
+      rsync
     ];
   };
 }

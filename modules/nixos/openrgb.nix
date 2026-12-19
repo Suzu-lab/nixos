@@ -5,6 +5,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -17,6 +18,7 @@ in
   config = lib.mkIf cfg.enable {
     services.hardware.openrgb = {
       enable = true;
+      package = pkgs.openrgb-with-all-plugins;
       # AMD B550 chipset -> load i2c-piix4 for SMBus access (RAM + motherboard).
       # Also pulls in i2c-dev (already on via hardware.i2c.enable). GPU RGB is
       # reached over the card's own i2c bus, no extra module needed.

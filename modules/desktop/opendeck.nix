@@ -2,7 +2,7 @@
 # from Azelphur's opendeck-nix fork into pkgs/opendeck). Native webkitgtk renders on NixOS —
 # the AppImage failed with EGL_BAD_PARAMETER. The AKP03E is a rebadged Mirabox N3 with no vendor
 # driver; it's driven by the 4ndv/opendeck-akp03 plugin (installed in OpenDeck's GUI → Plugins).
-# Keys map to companion-ctl / ask-screen / wpctl / niri commands (see companion README).
+# Keys and knobs map to `reika-ctl` commands (layout: modules/ai/reika-desktopd/README.md).
 { pkgs, ... }:
 {
   environment.systemPackages = [ pkgs.opendeck ];
@@ -39,7 +39,9 @@
         SUBSYSTEM=="usb", ATTRS{idVendor}=="6603", ATTRS{idProduct}=="1002", GROUP="users", MODE="0660", TAG+="uaccess"
         SUBSYSTEM=="usb", ATTRS{idVendor}=="5548", ATTRS{idProduct}=="1001", GROUP="users", MODE="0660", TAG+="uaccess"
         SUBSYSTEM=="usb", ATTRS{idVendor}=="0200", ATTRS{idProduct}=="2000", GROUP="users", MODE="0660", TAG+="uaccess"
+        SUBSYSTEM=="usb", ATTRS{idVendor}=="6602", ATTRS{idProduct}=="1000", GROUP="users", MODE="0660", TAG+="uaccess"
 
+        KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="6602", ATTRS{idProduct}=="1000", GROUP="users", MODE="0660", TAG+="uaccess"
         KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0300", ATTRS{idProduct}=="1001", GROUP="users", MODE="0660", TAG+="uaccess"
         KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0300", ATTRS{idProduct}=="1002", GROUP="users", MODE="0660", TAG+="uaccess"
         KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0300", ATTRS{idProduct}=="1003", GROUP="users", MODE="0660", TAG+="uaccess"

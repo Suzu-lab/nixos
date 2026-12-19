@@ -66,5 +66,7 @@
     ./ai/imagegen-host.nix  # Data dirs + control for the containerized ComfyUI/SwarmUI image stack
     ./ai/roleplay-host.nix  # Data dirs + control + phone access for the containerized SillyTavern RP stack
     ./ai/model-tools.nix    # Shared model-download CLIs (hf + hf-transfer + aria2) for all AI stacks
+    ./ai/hermes             # Reika on Hermes Agent — native service (docs/companion/SPEC.md)
+    ./ai/reika-desktopd     # Reika's desktop-session daemon (user unit, Unix socket; SPEC Phase 3)
   ];
 }

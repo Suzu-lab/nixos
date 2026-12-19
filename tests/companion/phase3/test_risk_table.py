@@ -7,8 +7,8 @@ def test_no_registered_tool_missing_from_risk_table(hermes):
     from tools.registry import registry
     policy = import_module(hermes.__name__ + ".policy")
     names = {n for n in registry.get_all_tool_names() if not n.startswith("mcp__")}
-    names.discard("browser_put_draft")  # registered by test_desktopd's grant test, listed anyway
-    assert "screen_capture" in names, "reika-guard's own tool should be registered"
+    for own in ("screen_capture", "browser_get_page", "browser_get_draft", "browser_put_draft"):
+        assert own in names, f"reika-guard's own tool {own} should be registered"
     missing = sorted(n for n in names if n not in policy.RISK)
     assert missing == [], f"add these to policy.RISK: {missing}"
     assert len(names) > 60  # sanity: we really enumerated the registry

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Control client for the local image-generation stack (ComfyUI + SwarmUI), called by the Ajazz
 # AKP03E stream deck (OpenDeck "Run Command") and niri keybinds. Talks to ComfyUI's HTTP API on
-# the published 127.0.0.1:8188 — the same localhost pattern companion-ctl uses for llama/kokoro.
-# Kept separate from companion-ctl so the two AI stacks stay decoupled.
+# the published 127.0.0.1:8188 — the same localhost pattern reika-ctl uses for llama-swap.
+# Kept separate from reika-ctl so the two AI stacks stay decoupled.
 #
 #   imagegen-ctl free     # unload the cached checkpoint (fast — but the process keeps its VRAM pool)
 #   imagegen-ctl stop     # docker-stop comfyui+swarmui: fully returns VRAM, incl. the ROCm/PyTorch
@@ -11,10 +11,10 @@
 #   imagegen-ctl status   # is the ComfyUI engine up?
 #
 # VRAM coexistence: the 16 GB card holds the LLM *or* an SDXL generation, not both. Typical flow:
-#   companion-ctl gpu-free   # LLM → CPU, GPU freed
+#   reika-ctl gpu-free   # LLM → CPU, GPU freed
 #   …generate in SwarmUI…
 #   imagegen-ctl free        # release ComfyUI's VRAM
-#   companion-ctl gpu-back   # LLM back on the GPU, vision restored
+#   reika-ctl gpu-back   # LLM back on the GPU, vision restored
 # `free` is the ComfyUI counterpart to llama-swap's unload; it POSTs the built-in /free endpoint.
 set -euo pipefail
 comfy="http://127.0.0.1:8188"

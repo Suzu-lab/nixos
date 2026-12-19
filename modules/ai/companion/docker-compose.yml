@@ -1,30 +1,22 @@
-# Local AI companion stack — persistent, reboot-surviving definition.
-# Consolidates everything we wired up by hand: the shared network, the tuned
-# llama-server flags, OLV's mounts + OMP threads, and restart policies so the
-# whole stack comes back on its own after a reboot or crash.
+# Reika's local services (Hermes, modules/ai/hermes, talks to them on host loopback):
+#   llama-swap  the models: `fast` resident on CPU, `deep` on the GPU on demand
+#   searxng     web search for Hermes' web toolset
+#   kokoro      TTS, kept for Phase 9 voice (unused until then)
 #
 #   Start:   docker compose -f ~/nixos/modules/ai/companion/docker-compose.yml up -d
 #   Stop:    docker compose -f ~/nixos/modules/ai/companion/docker-compose.yml down
 #   Logs:    docker compose -f ~/nixos/modules/ai/companion/docker-compose.yml logs -f
 #
-# This compose file and conf.yaml live in the nixos repo (backed up on GitHub) and ARE
-# the live files — conf.yaml is mounted into OLV from here, so edit it here + restart.
-# Big data (models, TTS voices, whisper models, OLV source clone) stays on the NVMe.
-#
-# restart: unless-stopped => Docker auto-starts these when the daemon starts on boot
-# (NixOS enables docker.service), and restarts them if they crash — unless you ran
-# `down`/`stop` explicitly. Services reach each other by name on the default network,
-# so OLV's conf.yaml uses http://llama:8080/v1 (service name = hostname).
+# restart: unless-stopped => Docker starts these when the daemon starts on boot and restarts
+# them if they crash — unless you ran `down`/`stop` explicitly. Models stay on the NVMe.
 
 name: companion
 
 services:
-  # llama-swap (Phase 7): OpenAI-compatible proxy that loads/unloads llama-server on demand by
-  # the request's `model` field. OLV always requests model `chat`; which config `chat` resolves to
-  # is swapped by `companion-ctl gpu-free|gpu-back` via the active.yaml symlink (→ llama-swap.yaml
-  # GPU-VL, or llama-swap-cpu.yaml CPU-text). Swapping restarts ONLY llama-swap, so OLV keeps its
-  # conversation. The symlink lives on the NVMe and resets to GPU on nixos activation (tmpfiles L+
-  # in companion-host.nix).
+  # llama-swap: OpenAI-compatible proxy that loads/unloads llama-server on demand by the request's
+  # `model` field. Its config is the active.yaml symlink, which `reika-ctl gpu-free|gpu-back` points
+  # at llama-swap-cpu.yaml (no `deep`) or llama-swap.yaml and then restarts only this container. The
+  # symlink resets to the GPU config on nixos activation (tmpfiles L+ in companion-host.nix).
   llama-swap:
     # Pinned by DIGEST, not tag. `:vulkan` is a moving nightly tag, and upstream stopped publishing
     # versioned `vNNN-vulkan-bNNNN` tags at v182 (whose llama.cpp b7653 is OLDER than what we ran),
@@ -39,19 +31,18 @@ services:
       - /home/suzu/ai-models/models:/models
       - /home/suzu/ai-models/llama-swap/active.yaml:/app/config.yaml   # symlink → GPU or CPU config
     ports:
-      - "127.0.0.1:8080:8080"          # host access for ask-screen / tuning; llama-swap proxies to the model
+      - "127.0.0.1:8080:8080"          # Hermes and reika-ctl; llama-swap proxies to the model
 
-  # Natural local TTS (Phase 4). Kokoro (82M) via an OpenAI-compatible server; OLV's
-  # openai_tts backend points at http://kokoro:8880/v1. CPU image — fast + no torch/AMD pain.
+  # Natural local TTS: Kokoro (82M) via an OpenAI-compatible server. CPU image. Unused until
+  # Phase 9 (voice); kept running and pinned so it is ready then.
   kokoro:
     image: ghcr.io/remsky/kokoro-fastapi-cpu:v0.2.2
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8880:8880"   # host access for the ask-screen hotkey's TTS (OLV uses the internal name)
+      - "127.0.0.1:8880:8880"
 
-  # Self-hosted metasearch (Phase 5). The mcp-searxng tool (run inside OLV) queries this
-  # instance's JSON API by service name; SearXNG fans out to public engines. See
-  # searxng-settings.yml (json format on, limiter off).
+  # Self-hosted metasearch. Hermes' native searxng web backend queries this instance's JSON API
+  # (modules/ai/hermes/default.nix). See searxng-settings.yml (json format on, limiter off).
   searxng:
     # Pinned by digest (2026-12-08): 2026.12.6+410179429. Bump only as its own step and re-run the engine
     # tests in docs/companion/LOG.md (Gate 2): engines break as sites change, and defaults move.
@@ -62,36 +53,6 @@ services:
       # see modules/nixos/secrets.nix. Needs `nixos-rebuild switch` to produce this path.
       - /run/secrets/rendered/searxng-settings.yml:/etc/searxng/settings.yml
     ports:
-      - "127.0.0.1:8888:8080"          # host access for debugging; MCP uses the internal name
+      - "127.0.0.1:8888:8080"          # Hermes (host loopback)
     environment:
       - SEARXNG_BASE_URL=http://localhost:8888/
-
-  olv:
-    image: open-llm-vtuber:local
-    restart: unless-stopped
-    command: ["python3", "run_server.py"]
-    environment:
-      OMP_NUM_THREADS: "16"            # CTranslate2 (faster-whisper) thread count
-    ports:
-      - "127.0.0.1:12393:12393"
-    volumes:
-      - /home/suzu/nixos/modules/ai/companion/conf.yaml:/app/conf.yaml
-      - /home/suzu/nixos/modules/ai/companion/mcp_servers.json:/app/mcp_servers.json
-      - /home/suzu/nixos/modules/ai/companion/searxng_mcp.py:/app/searxng_mcp.py
-      - /home/suzu/nixos/modules/ai/companion/memory_mcp.py:/app/memory_mcp.py
-      # Patched OLV source: normalize the server-VAD (raw-audio-data) audio to [-1,1] before ASR
-      # (upstream feeds int16-scaled floats -> Whisper detects wrong language + decodes slowly).
-      # Overrides the baked file without an image rebuild; the edit also lives in the build clone.
-      - /home/suzu/ai-models/olv/app/src/open_llm_vtuber/websocket_handler.py:/app/src/open_llm_vtuber/websocket_handler.py:ro
-      # Patched OLV source: retain image_url in conversation memory so follow-up questions
-      # about a picture still see it (upstream drops the image, flattening to text).
-      - /home/suzu/ai-models/olv/app/src/open_llm_vtuber/agent/agents/basic_memory_agent.py:/app/src/open_llm_vtuber/agent/agents/basic_memory_agent.py:ro
-      - /home/suzu/ai-models/tts:/app/tts_models
-      - /home/suzu/ai-models/olv/models:/app/models
-      - /home/suzu/ai-models/olv/uv-cache:/root/.cache/uv   # persist uvx-downloaded MCP tools
-      - /home/suzu/ai-models/memory:/app/memory             # long-term memory SQLite store (shared w/ consolidation)
-      - /home/suzu/ai-models/olv/chat_history:/app/chat_history  # persist chat logs (survives recreate + read by consolidation)
-    depends_on:
-      - llama-swap                     # start ordering only; OLV tolerates it not-yet-ready
-      - kokoro
-      - searxng

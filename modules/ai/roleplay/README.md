@@ -57,11 +57,9 @@ Memory system (Summarize + Vector Storage + STMB): guide §8.
 
 Bind to OpenDeck next to the gaming toggle. These are the **only** two moments VRAM changes hands:
 
-- `rp-on` — kills the companion's model (repoints her config → CPU, restarts her llama-swap, no
-  warm-up) so the GPU **and** her RAM are free for the RP model. OLV stays alive; her session is in
-  the chat log, not the process. Stray OLV calls during RP lazy-load her text model to RAM only.
-- `rp-off` — drops the RP model, then `companion-ctl gpu-back` brings her back on the GPU with
-  vision, warmed.
+- `rp-on` — repoints Reika's llama-swap to its CPU config (no `deep`) and restarts it, no warm-up:
+  the GPU is free and only her 4B `fast` stays in RAM. Hermes' chats are untouched.
+- `rp-off` — drops the RP model, then `reika-ctl gpu-back` lets `deep` load on the GPU again.
 
 ## Endpoints
 

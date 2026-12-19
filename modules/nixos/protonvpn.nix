@@ -102,7 +102,7 @@ let
 
   serverNames = lib.attrNames servers;
 
-  # Escape hatch + switcher, in the same shape as companion-ctl / imagegen-ctl / rp-on.
+  # Escape hatch + switcher, in the same shape as reika-ctl / imagegen-ctl / rp-on.
   protonvpn-ctl = pkgs.writeShellApplication {
     name = "protonvpn-ctl";
     runtimeInputs = [
@@ -285,7 +285,7 @@ in
         iptables -A proton-ks -m mark --mark 0x80000/0xff0000 -j RETURN
         # All of RFC1918, not just the LAN prefix. Two reasons, both learned the hard way:
         #   - The original `192.168.0.0/24` missed the **Docker bridges** (172.17-172.20), so every
-        #     host->container connection was rejected — the companion on 172.18.0.5:12393 included.
+        #     host->container connection was rejected (the old companion container included).
         #   - The LAN prefix itself already moved once (192.168.1.0/24 -> 192.168.0.0/24 when the
         #     Archer became the router), and a hardcoded /24 would have silently cut the LAN off.
         # Safe to allow wholesale: private ranges are not routable on the public internet, so they

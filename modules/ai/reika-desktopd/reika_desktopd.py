@@ -4,7 +4,7 @@
 Runs as Suzu (systemd user unit). Serves HTTP on a Unix socket; the caller's role comes from the
 kernel (SO_PEERCRED), not from a token (Suzu, 2026-12-08):
 
-  uid == the daemon's own uid  → "suzu"    POST /summon, /screen/user_capture, /status
+  uid == the daemon's own uid  → "suzu"    POST /summon, /summon/cancel, /screen/user_capture, /status
   uid == the hermes user       → "hermes"  POST /context/take, /screen/capture,
                                                 /browser/get_page, /browser/get_draft, /browser/put_draft
   anyone else                  → 403
@@ -16,9 +16,9 @@ Suzu; the host connects there and relays JSON lines. The hermes side never reach
 The hermes side is reachable by anything running as `hermes`, including the agent's own terminal.
 So this daemon enforces every sensitive decision itself:
   - /screen/capture asks Suzu with a desktop yes/no dialog (no answer in 60 s = no);
-  - /browser/put_draft needs a live summon grant: same tab, same field, same turn, unused, < 120 s.
+  - /browser/put_draft needs a live summon grant: same tab, same field, same turn, unused, < 300 s.
 It never clicks, types, submits or injects input; there is no endpoint that could.
-Summon context lives in memory only, for 60 s, and is handed out once.
+Summon context lives in memory only, for 60 s (180 s for a plain summon), and is handed out once.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import pwd
+import re
 import secrets
 import socket
 import socketserver
@@ -42,9 +43,16 @@ from typing import Any, Callable, Optional
 
 log = logging.getLogger("reika-desktopd")
 
-CONTEXT_TTL = 60.0
-GRANT_TTL = 120.0
+CONTEXT_TTL = 60.0  # quick actions: the chat starts at once
+# Suzu, 2026-12-14 (review M4): a plain summon (Mod+G) waits for Suzu to type, so it holds longer.
+SUMMON_CONTEXT_TTL = 180.0
+EXCERPT_CHARS = 50  # what reika-ctl shows of the selection (chat title), so Suzu sees what was taken
+RECENT_GRANTS = 8  # grant ids remembered after replacement, so a refused write-back still notifies
+GRANT_TTL = 300.0  # Suzu, 2026-12-09: slow fast-model turns ran past 120 s
 SELECTION_CAP = 16 * 1024
+# Suzu, 2026-12-14: looks carry no text (selection, draft): it is useless for a look and confuses the
+# model. Window metadata (niri app_id/title, Zen page title/url) stays.
+NO_TEXT_ACTIONS = frozenset({"look", "look-region"})
 BODY_CAP = 256 * 1024
 CONFIRM_TIMEOUT = 60
 CAPTURE_KEEP = 600.0
@@ -83,8 +91,8 @@ class Extension:
         return False
 
     def snapshot(self) -> Optional[dict[str, Any]]:
-        """{"tab_id", "field_id", "url", "title", "draft"} for the active tab and its focused
-        text field (field_id/draft None when no text field is focused), or None."""
+        """{"tab_id", "field_id", "url", "title", "draft", "selection", "focused"} for the active tab
+        and its focused text field (field_id/draft None when no text field is focused), or None."""
         return None
 
     def get_page(self) -> dict[str, Any]:
@@ -259,7 +267,7 @@ class ExtensionBridge(Extension):
             return None
         return {"tab_id": r["tab_id"], "field_id": _str(r.get("field_id"), 64), "url": _str(r.get("url"), 4096),
                 "title": _str(r.get("title"), 1024), "draft": _str(r.get("draft"), SELECTION_CAP),
-                "focused": r.get("focused") is True}
+                "selection": _str(r.get("selection"), SELECTION_CAP), "focused": r.get("focused") is True}
 
     def get_page(self) -> dict[str, Any]:
         r = self.call("getPage", {"max_chars": PAGE_CHARS})
@@ -303,6 +311,31 @@ def focused_window() -> Optional[dict[str, Any]]:
     return {"app_id": data.get("app_id"), "title": data.get("title")}
 
 
+def niri_windows() -> Optional[list[dict[str, Any]]]:
+    """All windows with niri id, app_id and the time each was last focused (niri's monotonic clock)."""
+    try:
+        p = _run(["niri", "msg", "-j", "windows"])
+        data = json.loads(p.stdout or b"null") if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError) as err:
+        log.warning("niri windows failed: %s", err)
+        return None
+    if not isinstance(data, list):
+        return None
+    out = []
+    for w in data:
+        if not isinstance(w, dict):
+            continue
+        ts = w.get("focus_timestamp")
+        out.append({"id": w.get("id"), "app_id": w.get("app_id"), "focused": w.get("is_focused") is True,
+                    "focus_ts": (ts.get("secs", 0), ts.get("nanos", 0)) if isinstance(ts, dict) else None})
+    return out
+
+
+def meaningful(text: str) -> bool:
+    """At least 2 non-space characters: a lone dead-key accent (´, `, ~) is not a selection."""
+    return len("".join(text.split())) >= 2
+
+
 def primary_selection() -> Optional[str]:
     try:
         p = _run(["wl-paste", "--primary", "--no-newline", "--type", "text/plain"])
@@ -312,6 +345,14 @@ def primary_selection() -> Optional[str]:
     if p.returncode != 0 or not p.stdout:
         return None
     return p.stdout[:SELECTION_CAP].decode("utf-8", errors="replace")
+
+
+def desktop_notify(text: str) -> None:
+    """Tell Suzu on the desktop (Phase 6: write-back outcomes). Never blocks a request for long."""
+    try:
+        _run(["notify-send", "--app-name=Reika", "Reika", text])
+    except (OSError, subprocess.TimeoutExpired) as err:
+        log.warning("notify-send failed: %s", err)
 
 
 def confirm(question: str) -> bool:
@@ -328,13 +369,54 @@ def confirm(question: str) -> bool:
     return p.returncode == 0
 
 
+# Long-edge cap for captures (Suzu, 2026-12-14). Hermes embeds a native image at <= 1568 px
+# (tools/vision_tools.py:366 _EMBED_MAX_DIMENSION) and gets there by HALVING (:483): 3840 -> 1920 (too
+# big) -> 960x540, a quarter of what fits. Capturing at <= 1568 px means Hermes only re-encodes.
+CAPTURE_MAX_EDGE = 1568
+
+
+def focused_output() -> tuple[str, int, int]:
+    """Name and logical size of the output niri reports as focused (e.g. ("DP-1", 3840, 2160)).
+    Raises instead of guessing: a bare `grim` would capture every monitor, which is what this
+    exists to prevent."""
+    try:
+        p = _run(["niri", "msg", "-j", "focused-output"])
+        data = json.loads(p.stdout or b"null") if p.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError) as err:
+        raise RuntimeError(f"focused output unknown: {err}") from err
+    name = data.get("name") if isinstance(data, dict) else None
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("focused output unknown: niri returned no output name")
+    logical = data.get("logical") if isinstance(data.get("logical"), dict) else {}
+    w, h = logical.get("width"), logical.get("height")
+    if not (isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0):
+        raise RuntimeError(f"focused output unknown: niri gave no logical size for {name}")
+    return name, w, h
+
+
+def _scale_args(width: int, height: int) -> list[str]:
+    """`-s <factor>` so the long edge lands on CAPTURE_MAX_EDGE; nothing if it already fits. grim's
+    factor is relative to logical size, so this holds on any output scale."""
+    edge = max(width, height)
+    return [] if edge <= CAPTURE_MAX_EDGE else ["-s", f"{CAPTURE_MAX_EDGE / edge:.6f}"]
+
+
 def grim_capture(path: str, region: bool = False) -> None:
+    """Region: the rectangle Suzu picks with slurp. Otherwise: the focused output only, never all
+    monitors (Suzu, 2026-12-12). Either way scaled down to CAPTURE_MAX_EDGE on the long edge."""
     argv = ["grim"]
     if region:
         sel = _run(["slurp"], timeout=60)
         if sel.returncode != 0 or not sel.stdout.strip():
             raise RuntimeError("region selection cancelled")
-        argv += ["-g", sel.stdout.decode().strip()]
+        geometry = sel.stdout.decode().strip()
+        m = re.fullmatch(r"-?\d+,-?\d+ (\d+)x(\d+)", geometry)
+        if not m:
+            raise RuntimeError(f"unexpected region from slurp: {geometry!r}")
+        argv += ["-g", geometry] + _scale_args(int(m.group(1)), int(m.group(2)))
+    else:
+        name, w, h = focused_output()
+        argv += ["-o", name] + _scale_args(w, h)
     p = _run(argv + [path], timeout=10)
     if p.returncode != 0:
         raise RuntimeError(f"grim failed: {p.stderr.decode(errors='replace').strip()}")
@@ -361,6 +443,10 @@ class GrantRec:
     expires_at: float
     turn_id: Optional[str] = None
     used: bool = False
+    # Put-side focus tracking (Phase 6): the niri id of the Zen window focused at summon, and the
+    # last-focus time of every Zen window then. None = not tracked (tests without browser_app_ids).
+    window_id: Any = None
+    focus_marks: Optional[dict[Any, Any]] = None
 
 
 @dataclass
@@ -368,6 +454,7 @@ class Held:
     context: dict[str, Any]
     created_at: float
     grant: Optional[GrantRec] = None
+    ttl: float = CONTEXT_TTL
 
 
 @dataclass
@@ -385,7 +472,10 @@ class Daemon:
     # replaceable desktop access
     get_window: Callable[[], Optional[dict]] = focused_window
     get_selection: Callable[[], Optional[str]] = primary_selection
+    get_windows: Callable[[], Optional[list[dict[str, Any]]]] = niri_windows
     ask: Callable[[str], bool] = confirm
+    # None = silent (tests); main() sets desktop_notify.
+    notify: Callable[[str], None] = lambda text: None
     capture: Callable[[str, bool], None] = grim_capture
 
     def __post_init__(self) -> None:
@@ -393,6 +483,7 @@ class Daemon:
         self._confirm_lock = threading.Lock()
         self._held: Optional[Held] = None
         self._grant: Optional[GrantRec] = None
+        self._recent_grants: list[str] = []  # ids replaced or cancelled, newest last
         self._next_capture_at = float("-inf")
         self._read_lock = threading.Lock()
         self._next_read_at = float("-inf")
@@ -414,8 +505,9 @@ class Daemon:
         w = self.get_window()
         if w is not None:
             ctx["window"] = w
-        if (sel := self.get_selection()) is not None:
-            ctx["selection"] = sel
+        text = action not in NO_TEXT_ACTIONS
+        # Suzu, 2026-12-14 (review H2): refine works on the draft, never on a selection.
+        want_selection = text and action not in self.grant_actions
         snap = None
         # Only what Suzu is looking at: no page when another app is focused.
         browser_focused = self.browser_app_ids is None or (w is not None and w.get("app_id") in self.browser_app_ids)
@@ -429,33 +521,77 @@ class Daemon:
             snap = None
         if isinstance(snap, dict):
             ctx["page"] = {"url": snap.get("url"), "title": snap.get("title")}
-            if isinstance(snap.get("draft"), str):
+            # Suzu, 2026-12-14 (review H2): in Zen only the tab's own selection counts, an empty one
+            # included. Wayland's primary selection outlives a deselect: it is the last highlight in
+            # any app, maybe hours old.
+            if want_selection and isinstance(snap.get("selection"), str) and meaningful(snap["selection"]):
+                ctx["selection"] = snap["selection"][:SELECTION_CAP]
+            if text and isinstance(snap.get("draft"), str):
                 ctx["draft"] = snap["draft"][:SELECTION_CAP]
+        elif want_selection and (sel := self.get_selection()) is not None and meaningful(sel):
+            # Outside Zen (or Zen without a usable extension view): the primary selection. reika-ctl
+            # shows an excerpt in the chat title so a stale one is visible.
+            ctx["selection"] = sel
         grant = None
         if action in self.grant_actions and isinstance(snap, dict) \
                 and snap.get("tab_id") is not None and snap.get("field_id") is not None:
             grant = GrantRec(id=secrets.token_hex(16), tab_id=snap["tab_id"], field_id=snap["field_id"],
                              expires_at=self.clock() + GRANT_TTL)
+            if self.browser_app_ids is not None:
+                wins = self._browser_windows()
+                focused = [x for x in wins or [] if x["focused"]]
+                if not focused:
+                    grant = None  # cannot tell which Zen window this is: no grant rather than a loose one
+                else:
+                    grant.window_id = focused[0]["id"]
+                    grant.focus_marks = {x["id"]: x["focus_ts"] for x in wins or []}
         with self._lock:
-            self._held = Held(context=ctx, created_at=self.clock(), grant=grant)
-            self._grant = grant  # a new summon replaces any older grant
-        return {"held": True, "grant": grant is not None, "fields": sorted(k for k in ctx if k != "captured_at")}
+            self._retire_grant()  # a new summon replaces any older grant
+            self._held = Held(context=ctx, created_at=self.clock(), grant=grant,
+                              ttl=CONTEXT_TTL if action else SUMMON_CONTEXT_TTL)
+            self._grant = grant
+        out: dict[str, Any] = {"held": True, "grant": grant is not None,
+                               "fields": sorted(k for k in ctx if k != "captured_at")}
+        if isinstance(ctx.get("selection"), str):
+            out["selection_excerpt"] = " ".join(ctx["selection"].split())[:EXCERPT_CHARS]
+        return out
 
-    def user_capture(self, body: dict[str, Any]) -> dict[str, Any]:
+    def cancel(self, body: dict[str, Any]) -> dict[str, Any]:
+        """reika-ctl gave up after /summon (no grant for refine, capture cancelled, backend down):
+        drop the held context and its grant, so they never reach an unrelated chat (review M4)."""
+        with self._lock:
+            held, self._held = self._held, None
+            if held is not None and held.grant is not None and held.grant is self._grant:
+                self._retire_grant()
+                self._grant = None
+        return {"cancelled": held is not None}
+
+    def _retire_grant(self) -> None:
+        """Caller holds _lock. Remember the current grant's id: a turn may still try to use it."""
+        if self._grant is not None:
+            self._recent_grants = (self._recent_grants + [self._grant.id])[-RECENT_GRANTS:]
+
+    def user_capture(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         """Suzu pressed Mod+A / Mod+Shift+A: capture now, no dialog — the key press is consent.
-        The image is held with the summon context; delivering it into the chat is Phase 6."""
-        path = self._capture_file(region=bool(body.get("region")))
+        The image is held with the summon context; reika-guard names it in the chat turn."""
+        try:
+            path = self._capture_file(region=bool(body.get("region")))
+        except RuntimeError as err:
+            if str(err) == "region selection cancelled":
+                return 409, {"cancelled": True}  # Esc in slurp: reika-ctl stops quietly (review L3)
+            return 500, {"error": str(err)}
         w, h = png_size(path)
         with self._lock:
             held = self._held if self._held and self._fresh(self._held) else None
             ctx = held.context if held else {"captured_at": time.time()}
             ctx["image"] = {"path": path, "width": w, "height": h}
-            self._held = Held(context=ctx, created_at=self.clock(), grant=held.grant if held else None)
-        return {"held": True, "path": path}
+            self._held = Held(context=ctx, created_at=self.clock(), grant=held.grant if held else None,
+                              ttl=held.ttl if held else CONTEXT_TTL)
+        return 200, {"held": True, "path": path}
 
     # -- hermes side ------------------------------------------------------------------------
     def _fresh(self, held: Held) -> bool:
-        return self.clock() - held.created_at < CONTEXT_TTL
+        return self.clock() - held.created_at < held.ttl
 
     def take_context(self, body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -506,13 +642,28 @@ class Daemon:
             ok, why = self._grant_ok(g, body, now)
             if not ok:
                 log.warning("put_draft refused: %s", why)
+                gid = body.get("grant_id")
+                if g is not None and gid == g.id:
+                    # Only for real grants, so a hermes-uid caller with a wrong id can't spam Suzu.
+                    self.notify(f"Reika's version was NOT put in the box ({why}). Copy it from the chat.")
+                elif isinstance(gid, str) and gid in self._recent_grants:
+                    # Review M1: a newer summon replaced (or a failed action cancelled) this grant.
+                    self._recent_grants.remove(gid)  # once per grant
+                    self.notify("Reika's version was NOT put in the box (a newer summon replaced it). "
+                                "Copy it from the chat.")
                 return 403, {"error": f"refused: {why}"}
             assert g is not None
             g.used = True  # consumed even if the extension then fails: one attempt per grant
         try:
-            return 200, self.extension.put_draft(g.tab_id, g.field_id, text)
+            out = self.extension.put_draft(g.tab_id, g.field_id, text)
         except ExtensionUnavailable as err:
+            self.notify(f"Reika's version was NOT put in the box (Zen not reachable). Copy it from the chat.")
             return 503, {"error": str(err)}
+        except Exception as err:
+            self.notify(f"Reika's version was NOT put in the box ({err}). Copy it from the chat.")
+            raise
+        self.notify("Reika put her version in the box. Nothing was posted; the Reika button can restore yours.")
+        return 200, out
 
     def _grant_ok(self, g: Optional[GrantRec], body: dict[str, Any],
                   now: Optional[dict[str, Any]]) -> tuple[bool, str]:
@@ -528,14 +679,40 @@ class Daemon:
             return False, "different turn"
         if not isinstance(now, dict):
             return False, "cannot see the focused tab"
-        if now.get("focused") is not True:
-            # e.g. Suzu switched to a private window after the summon (review M3, put side)
+        if g.focus_marks is not None:
+            # Phase 6 (Suzu, 2026-12-09): Zen need not be focused now (the Hermes composer usually is),
+            # but no OTHER Zen window may have been focused since the summon, private ones included —
+            # niri sees those, the extension does not (review M3, put side).
+            why = self._zen_focus_changed(g)
+            if why:
+                return False, why
+        elif now.get("focused") is not True:
             return False, "Zen window not focused"
         if now.get("tab_id") != g.tab_id:
             return False, "different tab"
         if now.get("field_id") != g.field_id:
             return False, "different field"
         return True, ""
+
+    def _browser_windows(self) -> Optional[list[dict[str, Any]]]:
+        wins = self.get_windows()
+        if wins is None:
+            return None
+        return [w for w in wins if self.browser_app_ids is None or w.get("app_id") in self.browser_app_ids]
+
+    def _zen_focus_changed(self, g: GrantRec) -> str:
+        wins = self._browser_windows()
+        if wins is None:
+            return "cannot see the window list"
+        if not any(w["id"] == g.window_id for w in wins):
+            return "the Zen window from the summon is gone"
+        marks = g.focus_marks or {}
+        for w in wins:
+            if w["id"] == g.window_id or w["focus_ts"] is None:
+                continue
+            if w["id"] not in marks or marks[w["id"]] is None or w["focus_ts"] > marks[w["id"]]:
+                return "another Zen window was focused after the summon"
+        return ""
 
     def agent_capture(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         reason = body.get("reason") if isinstance(body.get("reason"), str) else ""
@@ -598,7 +775,8 @@ class Daemon:
         return {
             "/status": ("suzu", lambda b: (200, {"ok": True, "extension": self.extension.connected()})),
             "/summon": ("suzu", ok(self.summon)),
-            "/screen/user_capture": ("suzu", ok(self.user_capture)),
+            "/summon/cancel": ("suzu", ok(self.cancel)),
+            "/screen/user_capture": ("suzu", self.user_capture),
             "/context/take": ("hermes", ok(self.take_context)),
             "/screen/capture": ("hermes", self.agent_capture),
             "/browser/get_page": ("hermes", self.get_page),
@@ -746,7 +924,8 @@ def main() -> None:
     ext_sock = bridge.listen()
     threading.Thread(target=bridge.serve_forever, args=(ext_sock,), daemon=True, name="extension").start()
     d = Daemon(hermes_uid=hermes_uid, capture_dir=os.environ.get("REIKA_CAPTURE_DIR", "/run/reika/captures"),
-               capture_gid=gid, grant_actions=actions, browser_app_ids=browsers, extension=bridge)
+               capture_gid=gid, grant_actions=actions, browser_app_ids=browsers, extension=bridge,
+               notify=desktop_notify)
     srv = make_server(d, sock_path, gid)
     log.info("listening on %s (suzu uid %d, hermes uid %d); extension link on %s", sock_path, d.suzu_uid,
              hermes_uid, ext_path)

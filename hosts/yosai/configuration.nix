@@ -123,4 +123,10 @@
   # Shared model-download CLIs (hf/huggingface-cli + hf-transfer + aria2c) used by all three AI
   # stacks. hf for Hugging Face weights; aria2c for CivitAI and other direct-URL downloads.
   suzu.ai.modelTools.enable = true;
+
+  # Reika on Hermes Agent — native systemd service as the `hermes` user, talking to the companion's
+  # llama-swap on 127.0.0.1:8080. API on 127.0.0.1:8642. See modules/ai/hermes/README.md.
+  suzu.ai.hermes.enable = true;
+  # Reika's desktop-session daemon: summon context, captures, browser bridge. See its README.
+  suzu.ai.reika-desktopd.enable = true;
 }

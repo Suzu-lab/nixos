@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Reika for Zen",
   "short_name": "Reika",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Lets Reika read the page and the comment box you are in, when you ask her. Talks only to reika-desktopd on this PC, through native messaging. Never clicks, types or submits.",
   "browser_specific_settings": {
     "gecko": {

@@ -89,7 +89,7 @@ services:
 
   # Anima LoRA trainer (Phase 8). ON-DEMAND, not a daemon: the `train` profile keeps it out of
   # `docker compose up -d`; you invoke it explicitly and it exits when the run finishes:
-  #   companion-ctl gpu-free && imagegen-ctl free        # training wants the WHOLE 16 GB card
+  #   reika-ctl gpu-free && imagegen-ctl free        # training wants the WHOLE 16 GB card
   #   docker compose --profile train build trainer       # first time (or after a ref bump)
   #   docker compose --profile train run --rm trainer    # runs the deepspeed command below
   # Copy the chosen epoch from training/output/ into image/loras/anima/ to use the LoRA.

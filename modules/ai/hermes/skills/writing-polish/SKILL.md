@@ -31,10 +31,14 @@ the "Polish selection" quick action.
    - "fix grammar": only correct errors; do not restyle.
    - translations: natural target-language phrasing, same register.
    - several items (e.g. a list of comments): handle each separately and keep their order.
-3. Write in the text's language (Brazilian Portuguese or English) unless he asks for a translation.
-   Your writing-preference notes about Suzu (memory) apply.
-4. Put the finished text inside `<result></result>`: no preface, no quotes around it. If you made a
-   judgment call, add one short note after `</result>`.
+3. Write in the text's language (Brazilian Portuguese or English) unless he asks for a translation,
+   whatever language the page around it is in. Give **exactly one version** in one `<result>`: no
+   alternatives, no second language. A second `<result>` means nothing is copied for him.
+   Your notes about Suzu's writing are already in your prompt: apply them. Call no tools for this
+   skill, `memory` included.
+4. Your answer **starts with `<result>`**: no greeting or preface before it ("Here is…", "Aqui
+   está…"), no quotes around the text. If you made a judgment call, add one short note after
+   `</result>`.
 
 ## Pitfalls
 

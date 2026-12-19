@@ -148,6 +148,12 @@ in
           cp ${./reika-guard}/*.py ${./reika-guard}/plugin.yaml ${./reika-guard}/LICENSE.clawd \
              ${./reika-guard}/README.md $out/
         '')
+        # reika-extract (Phase 6): local web_extract backend (fetch + readable text, no JavaScript,
+        # no cloud). Selected below with web.extract_backend. See reika-extract/README.md.
+        (pkgs.runCommand "reika-extract" { } ''
+          mkdir -p $out
+          cp ${./reika-extract}/*.py ${./reika-extract}/plugin.yaml ${./reika-extract}/README.md $out/
+        '')
       ];
 
       # Persona. Hermes reads SOUL.md from HERMES_HOME, not from the working directory.
@@ -184,9 +190,23 @@ in
           name = "llama-swap";
           base_url = "http://127.0.0.1:8080/v1";
           # Every llama-swap model runs `-c 65536 --parallel 1` (modules/ai/companion/llama-swap.yaml).
+          # supports_vision: native image input per chat model (agent/image_routing.py:141-173).
+          # `fast` has an mmproj only as a safety net for composer pastes (llama-swap.yaml), so false.
           models = {
-            fast.context_length = 65536;
-            deep.context_length = 65536;
+            fast = {
+              context_length = 65536;
+              supports_vision = false;
+            };
+            deep = {
+              context_length = 65536;
+              supports_vision = true;
+            };
+            # The same deep process with thinking off (llama-swap.yaml `setParamsByID`; Suzu,
+            # 2026-12-14): reika-ctl's polish when deep is warm. Also in the app's model picker.
+            deep-quick = {
+              context_length = 65536;
+              supports_vision = false;
+            };
           };
           discover_models = false;
         };
@@ -209,6 +229,10 @@ in
         # within the 5%-of-context budget. `fast` keeps the full toolset (Gate 1: 9/10).
         tools.tool_search.enabled = "on";
 
+        # Phase 6: Reika's quick-action skills (ported from Clawd, MIT), read-only from the store.
+        # Each is also a /skill-name command; reika-ctl dispatches them for the quick actions.
+        skills.external_dirs = [ "${./skills}" ];
+
         # Side tasks pinned to `fast`. Their default (`provider: auto`) inherits the session's main
         # model, so in a `deep` chat compression and titles would run on the slow heavy reasoner.
         # `fast` clears the 64k floor the compression model needs on its own (-c 65536).
@@ -223,7 +247,33 @@ in
             provider = "llama-swap";
             model = "fast";
           };
+          # Image ROUTE (Suzu, 2026-12-12): a `deep` chat sees images natively; a `fast` chat gets them
+          # described by `deep` (this block). Three settings together, verified in docs/companion/LOG.md:
+          # - this explicit aux backend keeps `vision_analyze` in every chat: Hermes decides whether the
+          #   tool exists at chat creation, from the DEFAULT model (`fast`), before the chat's model is
+          #   bound (tools/vision_tools.py:953-959, agent/turn_context.py:616);
+          # - `agent.image_input_mode = "native"` (below) overrides the rule that an explicit aux backend
+          #   forces the text detour for every chat (agent/image_routing.py:413-417);
+          # - `supports_vision` per model (providers.llama-swap.models): at call time the chat is bound,
+          #   so `deep` gets the image inside the tool result, `fast` falls back to this aux call.
+          # timeout: `deep` loads on demand onto the GPU; the 30 s default can expire mid-load.
+          vision = {
+            provider = "llama-swap";
+            model = "deep";
+            timeout = 180;
+          };
         };
+
+        # Images attach natively whatever the aux setting (see auxiliary.vision above). Also applies to
+        # images pasted into the composer: in a `fast` chat they go to fast's mmproj safety net.
+        agent.image_input_mode = "native";
+
+        # deep's chat template takes reasoning_effort low | high | xhigh only; Hermes' default is
+        # "medium", so every deep turn opened with a 400 and Hermes' "Reasoning-effort recovery:
+        # dropping reasoning config" retry (~4 s). `high` = what the retry ended up running (Suzu,
+        # 2026-12-14). Per-model, spelling-tolerant match (hermes_constants.py:1321-1382); fast keeps
+        # the global default.
+        agent.reasoning_overrides.deep = "high";
 
         # No unprompted outbound traffic, and nothing installed outside Nix.
         # - allow_lazy_installs: off stops the startup "default plugins" pass (fetches the online
@@ -241,7 +291,10 @@ in
         security.allow_lazy_installs = false;
         updates.check = false;
         plugins.auto_update_check_hours = 0;
-        plugins.enabled = [ "reika-guard" ];
+        plugins.enabled = [
+          "reika-guard"
+          "reika-extract"
+        ];
         model_catalog.enabled = false;
 
         # Hermes' default is "smart": an auxiliary LLM decides whether a flagged command is
@@ -257,11 +310,13 @@ in
         # fall back to a keyless tier of PUBLIC cloud endpoints (mcp.exa.ai, search.parallel.ai,
         # api.keenable.ai, Firecrawl — plugins/web/keyless_mcp.py), on by default, so queries would
         # leave the machine. keyless_rescue (retry a failed call through that tier) goes too.
-        # SearXNG is search-only: web_extract has no provider until Phase 3's URL-egress work, and
-        # fails with "No web extract provider configured". That's intended for now.
+        # SearXNG is search-only. web_extract goes to our own local backend (reika-extract, Phase 6,
+        # Suzu 2026-12-10): no Firecrawl stack needed. Hermes' SSRF gate and website policy run first;
+        # reika-guard's exact-URL egress rule and outside-content wrapping apply as for any web tool.
         # Replaces the spec's `searxng_mcp`: same instance, native backend, no MCP server process.
         web = {
           search_backend = "searxng";
+          extract_backend = "reika-local";
           keyless_fallback = false;
           keyless_rescue = false;
         };
@@ -364,5 +419,14 @@ in
     # The upstream module adds host users to the `hermes` group only in container mode. In native
     # mode Suzu needs it to read config.yaml/.env and the state DBs from the host CLI.
     users.users.${username}.extraGroups = [ config.services.hermes-agent.group ];
+
+    # Restart both Hermes processes when a plugin changes. Plugins (reika-guard, reika-extract) are
+    # linked into HERMES_HOME by activation (upstream nix/moduleCommon.nix:919) and imported once per
+    # process; neither upstream unit carries a trigger for them, so a switch swapped the files while the
+    # running gateway and backend kept the old code (docs/companion/LOG.md 2026-12-14: a fixed
+    # reika-guard stayed unloaded until a manual restart). The store paths change exactly when a
+    # plugin's content does. Restarting hermes-backend drops the desktop app's socket briefly.
+    systemd.services.hermes-agent.restartTriggers = config.services.hermes-agent.extraPlugins;
+    systemd.services.hermes-backend.restartTriggers = config.services.hermes-agent.extraPlugins;
   };
 }

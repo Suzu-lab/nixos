@@ -164,7 +164,7 @@ promptable. See the build guide's Phase 8 for dataset generation + curation crit
 **Run** (training wants the whole 16 GB card, so flush everything first):
 
 ```bash
-companion-ctl gpu-free && imagegen-ctl free            # LLM + ComfyUI → off the GPU
+reika-ctl gpu-free && imagegen-ctl free            # LLM + ComfyUI → off the GPU
 docker compose --profile train build trainer           # first time / after a DIFFUSION_PIPE_REF bump
 docker compose --profile train run --rm trainer        # runs deepspeed; saves one LoRA per epoch → training/output/
 ```
@@ -179,10 +179,10 @@ tag is in `trainer/Dockerfile` and CivitAI's on-site trainer is the escape hatch
 16 GB holds the LLM **or** an SDXL generation, not both. Reuse the companion's gaming-mode discipline:
 
 ```bash
-companion-ctl gpu-free   # LLM → CPU, GPU freed (she keeps talking, no vision)
+reika-ctl gpu-free   # LLM → CPU, GPU freed (she keeps talking, no vision)
 #   …generate in SwarmUI / ComfyUI…
 imagegen-ctl free        # release ComfyUI's cached checkpoint from VRAM
-companion-ctl gpu-back   # LLM back on the GPU, vision restored
+reika-ctl gpu-back   # LLM back on the GPU, vision restored
 ```
 
 `imagegen-ctl free` POSTs ComfyUI's `/free` (unload models + free cache) — the counterpart to
@@ -195,7 +195,7 @@ llama-swap's unload. Map it to a spare OpenDeck LCD key (OpenDeck "Run Command" 
 | Generation stalls: GPU 100% but power/temps sag, no progress | gfx1201 ROCm 7.x stall (should be fixed in 7.2) | Swap the `FROM` line to the 6.4.4 rollback, `docker compose build` |
 | `Memory access fault by GPU node … Page not present`, esp. after a system update | Host kernel amdgpu regression | Roll back the NixOS kernel generation (see the kernel-pin note in the build plan) |
 | Black / NaN images at VAE decode | fp16 VAE overflow | Start engine with `--fp32-vae`, or drop `sdxl-vae-fp16-fix` in `vae/` + a VAE Loader |
-| HIP out-of-memory when generating | LLM still resident | `companion-ctl gpu-free` before generating |
+| HIP out-of-memory when generating | LLM still resident | `reika-ctl gpu-free` before generating |
 | First gen after start slow, then fast | MIOpen/Triton autotune warmup | Expected; the `miopen-cache` volume persists it — don't delete casually |
 | `ImportError` from a custom node after recreate | deps installed at runtime, died with the container | Add them to `extra-requirements.txt` → rebuild |
 | Model dropdown empty | volume path mismatch | Confirm `.env` `AI_MODELS_ROOT` and that files sit in `image/checkpoints/`, refresh browser |

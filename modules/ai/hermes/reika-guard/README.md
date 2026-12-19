@@ -35,6 +35,11 @@ Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phases 3-
   `<untrusted_content source="the <tool> tool">…</untrusted_content>` plus a reminder. Existing
   tags inside the content are stripped first. Hermes runs this hook **fail-open**, so if the
   wrapper ever fails the plugin returns a "withheld" placeholder, never the raw content.
+  **Multimodal results** (Hermes' native image envelope `{"_multimodal": true, "content": [...]}`, e.g.
+  `vision_analyze` in a `deep` chat) are guarded **in place**: text parts and `text_summary` wrapped, one
+  reminder after the image, session tainted, image parts unchanged; the hook returns `None`. The hook may only
+  return a string (`tools/calls.py:323-340`), and stringifying the envelope turned the image into ~87k chars of
+  base64 that Hermes spilled to a file (2026-12-14). A failure still withholds the whole result.
 - **URL egress**: every URL in a tool's arguments must appear verbatim (after normalising scheme
   and host case, the fragment, default port and one trailing slash) in Suzu's messages, an earlier
   tool result, or summon context. Path and query must match. Otherwise Suzu sees the full URL.
@@ -58,6 +63,15 @@ Reika's safety layer, a Hermes plugin (spec: `docs/companion/SPEC.md`, Phases 3-
   an allowlist and/or has `reika-ctl summon` name the target chat.
 - **Summon grant**: if the daemon handed out a grant, one `browser_put_draft` call in that same
   turn passes without a Hermes prompt. The daemon is what enforces tab, field, turn and expiry.
+- **Refine write-back** (Phase 6): the summon block then says that her `<result>` goes into the box.
+  `post_llm_call` sends the `<result>…</result>` of that turn with the grant, once. That's the
+  only path for refine: the refine turn gets no tools (below). Two or more `<result>` blocks → nothing
+  is written (Suzu, 2026-12-14: an English draft once came back with an English and a Portuguese
+  option); reika-ctl tells Suzu. The `browser_put_draft` tool path stays for other grant actions.
+- **Text-only turns** (Suzu, 2026-12-14, Gate 6): in the turn started by a `refine` or `polish`
+  summon, every tool call is blocked with "answer from the text" — no approval prompt. On `fast` a
+  polish once called `web_extract` and the terminal (3 prompts in two runs). Later turns in that chat
+  have their tools back.
 - **`screen_capture`**: asks the daemon, which asks Suzu on the desktop (60 s, no answer = no).
   No extra Hermes prompt stacks on top. The dialog defaults to Deny, is rate-limited (30 s, 120 s
   after a deny) and labels the reason as text written by Reika. Returns a PNG path under

@@ -126,19 +126,14 @@
       "Mod+Shift+M".action.set-dynamic-cast-monitor = [ ];  # "watch this screen"
       "Mod+Shift+X".action.clear-dynamic-cast-target = [ ]; # blank her view
 
-      # "Aria, look at my screen" — captured straight INTO the conversation (via the app's
-      # control channel), so she answers in her voice/persona and follow-ups keep the image.
-      # Mod+A = whole screen, Mod+Shift+A = drag-select a region. (companion-ctl; app must be running.)
-      # The standalone `ask-screen` command still exists for a quick one-shot outside the app.
-      "Mod+A".action.spawn = [ "companion-ctl" "look" ];
-      "Mod+Shift+A".action.spawn = [ "companion-ctl" "look-region" ];
+      # Reika on Hermes (Phase 6; reika-ctl, see modules/ai/reika-desktopd/README.md).
+      # Mod+A / Mod+Shift+A: capture the screen / a dragged region and start a new chat in the Hermes
+      # app where Reika looks at it (vision on `deep`). Mod+G: capture context (focused window,
+      # selection, Zen page and draft), then focus the Hermes app; what you type next gets it.
+      "Mod+A".action.spawn = [ "reika-ctl" "summon" "--action" "look" ];
+      "Mod+Shift+A".action.spawn = [ "reika-ctl" "summon" "--action" "look-region" ];
+      "Mod+G".action.spawn = [ "reika-ctl" "summon" ];
 
-      # Summon / hide the companion's text prompt (replaces the Wayland-blocked Super+G).
-      "Mod+G".action.spawn = [ "companion-ctl" "toggle-prompt" ];
-
-      # Launch / relaunch the companion Electron app (dev launcher; idempotent — restarts her).
-      # M4 replaces this with a packaged binary + autostart on the Y70.
-      "Mod+Shift+G".action.spawn = [ "bash" "/home/suzu/nixos/modules/ai/companion/client/run.sh" ];
 
       # Enables you to escape from applications that may force Niri to stop processing shortcuts (like remote desktop and KVM)
       "Mod+Escape" = {

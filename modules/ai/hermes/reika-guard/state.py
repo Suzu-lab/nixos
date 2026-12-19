@@ -41,6 +41,8 @@ class Session:
     seen: set[str] = field(default_factory=set)
     grant: Optional[Grant] = None
     history_seeded: bool = False
+    # Turn started by a text-only quick action (refine, polish): every tool call in it is blocked.
+    no_tools_turn: Optional[str] = None
 
 
 def _state_dir() -> str:

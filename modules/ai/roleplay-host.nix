@@ -49,9 +49,9 @@ in
     ];
 
     # Stream-deck / CLI control (OpenDeck "Run Command" + niri keybinds), kept separate from
-    # companion-ctl / imagegen-ctl so the stacks stay decoupled. rp-on/rp-off are the two explicit
-    # GPU handoffs. rp-off calls `companion-ctl gpu-back` (from companion-host), which the inherited
-    # PATH makes resolvable; docker/coreutils are for rp-on's companion-llama-swap restart + symlink.
+    # reika-ctl / imagegen-ctl so the stacks stay decoupled. rp-on/rp-off are the two explicit
+    # GPU handoffs. They call `reika-ctl gpu-free` / `gpu-back` (from reika-desktopd), which the
+    # inherited PATH makes resolvable; docker is for rp-on's `docker stop` of the image engines.
     environment.systemPackages = [
       (pkgs.writeShellApplication {
         name = "rp-on";

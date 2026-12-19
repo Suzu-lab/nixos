@@ -34,6 +34,15 @@ models:
       --fit-target 6144 --parallel 1 -c 65536 -fa on
       --threads 16 -b 2048 -ub 2048 --jinja
     ttl: 600                # unload after 10 min idle, handing the GPU back
+    # `deep-quick`: the SAME process (no second load, no extra VRAM, shared prompt cache) with
+    # thinking off, for short writing jobs (reika-ctl polish when deep is warm; Suzu, 2026-12-14).
+    # Hermes can't ask for it itself: a disabled effort goes out as `reasoning_effort: "none"`, which
+    # this template rejects (it takes xhigh | high | low | off), and Hermes' recovery then drops the
+    # setting (= high). Forced here, overriding what the client sent. Absent from llama-swap-cpu.yaml.
+    filters:
+      setParamsByID:
+        "deep-quick":
+          reasoning_effort: "off"
 
   # ---- fast: CPU-only, resident. Qwen3.5-4B won the Gate 1 battery 9/10 (twice, identically);
   #      Nemotron Bolt E4B 8/10, Agents-A1-4B 7/10. See docs/companion/LOG.md. The two runners-up
@@ -41,9 +50,17 @@ models:
   "fast":
     cmd: >
       /app/llama-server -m /models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf
+      --mmproj /models/qwen3.5-4b/mmproj-F16.gguf --no-mmproj-offload
       --host 127.0.0.1 --port ${PORT}
       -ngl 0 --parallel 1 -c 65536 --threads 16 --jinja
     ttl: 0
+    # mmproj (unsloth/Qwen3.5-4B-GGUF mmproj-F16.gguf, 672,423,616 B, sha256 cd88edcf…f864; same repo as the
+    # model) is a SAFETY NET, not fast's vision: Hermes sends composer-pasted images natively under
+    # `image_input_mode: native`, and without an mmproj llama-server's 500 "image input is not supported" is
+    # not in Hermes' strip-and-retry list, so the image wedged the chat. Hermes still routes fast's own
+    # vision_analyze to deep (supports_vision false). --no-mmproj-offload: llama.cpp's default offloads the
+    # projector to the GPU regardless of -ngl, and fast must never touch VRAM. CPU cost: 4K capture
+    # 27.8 s to encode (docs/companion/LOG.md 2026-12-12).
 
   "fast-agents":
     cmd: >
@@ -59,18 +76,6 @@ models:
       -ngl 0 --parallel 1 -c 65536 --threads 16 --jinja
     ttl: 0
 
-  # ---- chat: the OUTGOING companion (OLV). Retired in Phase 7; kept so Reika keeps working. --
-  "chat":
-    cmd: >
-      /app/llama-server
-      -m /models/qwen3-vl-30b-a3b-abliterated/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated.i1-Q4_K_M.gguf
-      --mmproj /models/qwen3-vl-30b-a3b-abliterated/Huihui-Qwen3-VL-30B-A3B-Instruct-abliterated.mmproj-f16.gguf
-      --image-min-tokens 1024
-      --host 127.0.0.1 --port ${PORT}
-      -ngl 999 --n-cpu-moe 30 --parallel 1 -c 32768 -fa on -ctk q8_0 -ctv q8_0
-      --threads 16 -b 2048 -ub 2048 --jinja
-    ttl: 0
-
 # Residency. `persistent: true` on the CPU group is the whole guarantee: loading a GPU model can
 # never unload the resident one. Verified in llama-swap's own source — internal/router/group.go
 # only adds a model to the unload list when its group is NOT persistent.
@@ -83,5 +88,14 @@ groups:
   gpu:
     persistent: false
     exclusive: false      # loading a GPU model must not touch the cpu group
-    swap: true            # deep and chat take turns on the one GPU
-    members: ["deep", "chat"]
+    swap: true
+    members: ["deep"]
+
+# Load `fast` when llama-swap starts (i.e. at boot), so the first summon does not pay the model load.
+# `persistent: true` only keeps it once loaded; before this, after a reboot the first summon took 26.7 s
+# (3.6 s load + 11.6 s cold prefill; docs/companion/LOG.md 2026-12-12). Keys present in the pinned
+# v279 binary (`hooks`, `on_startup`, `preload`; upstream PR #235). Read once at container start.
+hooks:
+  on_startup:
+    preload:
+      - "fast"

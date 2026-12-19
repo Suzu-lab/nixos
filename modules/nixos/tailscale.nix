@@ -75,10 +75,10 @@ in
       partOf = [ "graphical-session.target" ];
       after = [ "graphical-session.target" ];
       wantedBy = [ "graphical-session.target" ];
-      # The action buttons shell out to the same CLIs the stream deck uses (companion-ctl, rp-on/off,
+      # The action buttons shell out to the same CLIs the stream deck uses (reika-ctl, rp-on/off,
       # imagegen-ctl), which live in the system profile. As a niri spawn the cockpit inherited the
       # session PATH; a systemd user service gets only the minimal systemd-user PATH, so hand it the
-      # system profile explicitly — otherwise `subprocess.run(["companion-ctl", …])` is FileNotFound.
+      # system profile explicitly — otherwise `subprocess.run(["reika-ctl", …])` is FileNotFound.
       # /run/wrappers must come FIRST: there is a `sudo` in /run/current-system/sw/bin too, but it
       # is not the setuid wrapper, so it dies with "must be owned by uid 0 and have the setuid bit
       # set" and exits 1 — indistinguishable from a normal command failure. The cockpit needs real

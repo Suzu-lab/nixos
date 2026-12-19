@@ -72,8 +72,8 @@ in
       ];
 
     # Stream-deck / CLI control for the image stack (OpenDeck "Run Command" + niri keybinds), kept
-    # separate from companion-ctl so the two stacks stay decoupled. Talks to ComfyUI's API on the
-    # published 127.0.0.1:8188 — the same localhost pattern companion-ctl uses for llama/kokoro.
+    # separate from reika-ctl so the two stacks stay decoupled. Talks to ComfyUI's API on the
+    # published 127.0.0.1:8188 — the same localhost pattern reika-ctl uses for llama-swap.
     environment.systemPackages = [
       (pkgs.writeShellApplication {
         name = "imagegen-ctl";

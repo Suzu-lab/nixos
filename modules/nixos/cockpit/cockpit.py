@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ai-cockpit — a tiny phone control panel for the local AI stacks. Spawned in the niri session
 # (niri spawn-at-startup, gated on suzu.system.remoteAccess.enable) so it inherits the graphical
-# session env: docker access, and niri/noctalia for the display commands — exactly like companion-ctl.
+# session env: docker access, and niri/noctalia for the display commands — exactly like reika-ctl.
 #
 # It serves a mobile web page (buttons + live VRAM / loaded-model readout) on 127.0.0.1:8090, which
 # Tailscale serve publishes to the tailnet on :443 (see modules/nixos/tailscale.nix). So the phone
@@ -10,11 +10,11 @@
 # Design notes:
 #   - Every button maps to an ALLOWLISTED action (a fixed argv or an internal HTTP unload) — there is
 #     no arbitrary command execution. The action names are the only thing the client can pick.
-#   - The command actions reuse the exact CLIs the stream deck already uses (rp-on/off, companion-ctl,
+#   - The command actions reuse the exact CLIs the stream deck already uses (rp-on/off, reika-ctl,
 #     imagegen-ctl), so behavior is identical to pressing the physical keys.
 #   - /action/* requires a custom header the page sets; a cross-site "simple" POST can't set it,
 #     which blocks CSRF from a random website that happens to know your tailnet name.
-#   - Stdlib only (like consolidate.py), runs on a bare python3.
+#   - Stdlib only, runs on a bare python3.
 import glob
 import json
 import os
@@ -29,9 +29,9 @@ BIND = ("127.0.0.1", 8090)
 ACTIONS = {
     "rp-on":            ("cmd", ["rp-on"]),
     "rp-off":           ("cmd", ["rp-off"]),
-    "gpu-free":         ("cmd", ["companion-ctl", "gpu-free"]),
-    "gpu-back":         ("cmd", ["companion-ctl", "gpu-back"]),
-    "displays-toggle":  ("cmd", ["companion-ctl", "displays-toggle"]),
+    "gpu-free":         ("cmd", ["reika-ctl", "gpu-free"]),
+    "gpu-back":         ("cmd", ["reika-ctl", "gpu-back"]),
+    "displays-toggle":  ("cmd", ["reika-ctl", "displays-toggle"]),
     "imagegen-free":    ("cmd", ["imagegen-ctl", "free"]),   # unload model, keep engines up
     "imagegen-stop":    ("cmd", ["imagegen-ctl", "stop"]),   # docker stop → full VRAM reclaim
     "imagegen-start":   ("cmd", ["imagegen-ctl", "start"]),  # bring the engines back up
@@ -99,10 +99,10 @@ def comfy_up():
 
 def displays_on():
     """True if monitors are powered on, False if off. Reads the SAME flag file the displays-toggle
-    action uses (companion-ctl: $XDG_RUNTIME_DIR/companion-displays-off exists ⇒ powered off), so this
+    action uses (reika-ctl: $XDG_RUNTIME_DIR/reika-ctl-displays-off exists ⇒ powered off), so this
     readout can never disagree with what the button last did."""
     rt = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
-    return not os.path.exists(os.path.join(rt, "companion-displays-off"))
+    return not os.path.exists(os.path.join(rt, "reika-ctl-displays-off"))
 
 
 # --- Proton VPN -------------------------------------------------------------------------------

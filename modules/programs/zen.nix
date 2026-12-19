@@ -7,6 +7,8 @@
 }:
 let
   cfg = config.suzu.programs.zen;
+  # Reika for Zen (docs/companion/SPEC.md Phase 4): built by modules/ai/reika-desktopd.
+  reika = config.suzu.ai.reika-desktopd;
 in
 {
   options.suzu.programs.zen.enable = lib.mkEnableOption "Zen Browser";
@@ -19,6 +21,11 @@ in
     
         enable = true;
         setAsDefaultBrowser = true;
+
+        # Reika's native-messaging host (passed to nixpkgs' wrapFirefox; on Zen the wrapper links
+        # it into ~/.mozilla/native-messaging-hosts at every launch). Without HM this becomes a
+        # wrapFirefox override; see modules/ai/reika-desktopd/README.md "Install".
+        nativeMessagingHosts = lib.optionals reika.enable [ reika.zenExtension.nativeHost ];
 
         policies =
         let
@@ -77,9 +84,25 @@ in
               install_url = "https://addons.mozilla.org/firefox/downloads/latest/styl-us/latest.xpi";
               installation_mode = "force_installed";
             };
+          }
+          // lib.optionalAttrs reika.enable {
+            # Signature checks are off for Reika (below), so hand installs are limited to AMO
+            # (review L4): "Install Add-on From File" and installs started by other sites are
+            # refused, so no unsigned add-on can take over Reika's id. Policy installs and Firefox
+            # Sync (which installs from AMO) are not affected; existing add-ons stay.
+            "*" = {
+              install_sources = [ "https://addons.mozilla.org/*" ];
+            };
+            # Reika for Zen: unsigned, from the Nix store. A file:// install_url is re-tried on every
+            # Zen start, but Zen only installs it when its version is newer: the reika-desktopd module
+            # refuses to build changed sources under an old version (zen-extension.lock.json).
+            ${reika.zenExtension.id} = {
+              install_url = "file://${reika.zenExtension.xpi}";
+              installation_mode = "force_installed";
+            };
           };
 
-          Preferences = mkLockedAttrs {
+          Preferences = mkLockedAttrs ({
             
             # Browser and tab behavior
             "browser.aboutConfig.showWarning" = false;
@@ -121,7 +144,13 @@ in
             # XDG poral integration
             "widget.use-xdg-desktop-portal.file-picker" = 1;
             "widget.use-xdg-desktop-portal.settings" = 1;
-          };
+          }
+          // lib.optionalAttrs reika.enable {
+            # Lets the unsigned Reika extension install (Suzu, 2026-12-09). Side effect: Zen also
+            # accepts unsigned add-ons installed by hand. Allowed in policies only because Zen is
+            # built with MOZ_REQUIRE_SIGNING=false.
+            "xpinstall.signatures.required" = false;
+          });
         };
 
         profiles.default = {

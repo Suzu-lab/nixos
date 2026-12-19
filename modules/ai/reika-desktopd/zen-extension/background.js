@@ -132,9 +132,17 @@ async function snapshot() {
   // Without private-window permission, "last focused" resolves to the newest NORMAL window even
   // while Suzu is in a private one (review M3). focused=false tells the daemon not to take this
   // tab as "what Suzu sees" at summon.
+  // The page's own selection (Phase 6): the Wayland primary selection is unreliable while typing
+  // with dead keys (fcitx5 compose puts a lone accent there).
+  let selection = null
+  try {
+    selection = await inTab(tab.id, pageSelection)
+  } catch (e) {
+    /* unscriptable page: the daemon falls back to the primary selection */
+  }
   const win = await browser.windows.get(tab.windowId).catch(() => null)
   return { tab_id: tab.id, field_id: field.field_id, url: tab.url, title: tab.title || '', draft: field.text,
-    focused: !!(win && win.focused) }
+    selection, focused: !!(win && win.focused) }
 }
 
 async function getPage({ max_chars }) {
@@ -189,6 +197,20 @@ async function restore() {
 // Page functions. Each runs inside the tab and must be self-contained (they are serialised).
 // Field ids live in this extension's sandbox (globalThis.__reika); the page cannot see or forge them.
 // ---------------------------------------------------------------------------------------------
+
+function pageSelection() {
+  // Text selected inside a <textarea>/<input> is not part of window.getSelection(): read the
+  // focused box's own range first (seen live: a term selected in the post box came back empty).
+  let el = document.activeElement
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement
+  if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && el.type !== 'password' &&
+      typeof el.selectionStart === 'number' && el.selectionEnd > el.selectionStart) {
+    const t = String(el.value || '').slice(el.selectionStart, el.selectionEnd)
+    if (t.trim()) return t.slice(0, 16000)
+  }
+  const t = String(window.getSelection ? window.getSelection() : '')
+  return t.trim() ? t.slice(0, 16000) : null
+}
 
 function pageFocusedField() {
   const R = (globalThis.__reika = globalThis.__reika || { ids: new WeakMap(), els: new Map() })

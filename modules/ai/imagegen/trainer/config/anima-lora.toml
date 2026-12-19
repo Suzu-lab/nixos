@@ -8,7 +8,7 @@
 #   /config   = ./trainer/config             (this file + anima-dataset.toml, git-backed)
 #
 # Run (after flushing the GPU — training wants the whole card):
-#   companion-ctl gpu-free && imagegen-ctl free
+#   reika-ctl gpu-free && imagegen-ctl free
 #   docker compose --profile train run --rm trainer
 # then copy the chosen epoch's .safetensors into $AI_MODELS_ROOT/image/loras/anima/ to use it.
 

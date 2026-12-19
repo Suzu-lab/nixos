@@ -718,3 +718,123 @@ with an auxiliary LLM approving commands.
 | Desktop trusts `HERMES_DESKTOP_HERMES` without probe | apps/desktop/electron/main.ts `shouldTrustHermesOverride` | **confirmed** (stub refusals in desktop.log) |
 | Desktop env-var remote leaves "This device" primary → forced-local spawn | connection-registry.ts `resolveRegistryLocalRoute`, :1594 migration | **confirmed**; connection.json remote primary used instead |
 | Pet floats outside the main window on Linux | probe 2 said own overlay window | **not yet** — renders inside the main window at Gate 2; Phase 5 |
+
+## Phase 3 — plugin API, sandbox, terminal env (REV-C a9994c5, verified 2026-12-08)
+
+| Claim | Source / evidence | Status |
+|---|---|---|
+| Plugin manifest = `plugin.yaml` (name, version, description, `provides_hooks`) + `__init__.py` with `register(ctx)` | plugins/security-guidance/{plugin.yaml,__init__.py}; plugins/AGENTS.md "Plugin kinds" | **confirmed** |
+| User plugins are opt-in: loaded only if listed in `plugins.enabled` | hermes_cli/plugins.py:612-624 (`_get_enabled_plugins`, "None = opt-in default") | **confirmed** |
+| Nix packaging: `services.hermes-agent.extraPlugins` symlinks a dir (plugin.yaml + `__init__.py` at root) as `plugins/nix-managed-<name>` | nix/moduleCommon.nix:419-438, :913-922 | **confirmed** |
+| Hooks: `ctx.register_hook(name, fn)`; callbacks signature-inspected, `**kwargs` gets the full payload | website/docs/user-guide/features/hooks.md:455-460; plugins/AGENTS.md compat contract | **confirmed** (docs + example plugin) |
+| `pre_tool_call` may return `{"action":"approve","message","rule_key"}` → the human-approval gate | hermes_cli/plugins.py:1370-1409 `_resolve_block_from_details` → approval/gate.py:1440 `request_tool_approval` | **confirmed** |
+| …and it fails closed (gate error, deny, timeout, no human present) | plugins.py:1391-1397; gate.py:1331-1338 `fail_closed_when_no_human=True` | **confirmed** |
+| A raising/timed-out `pre_tool_call` callback blocks the tool | hooks.md:396, :600 | **docs only** — tools/calls.py:234 catches dispatcher errors at debug level; exercise in tests |
+| Plugin approvals offer once / session / **always**; a plugin cannot hide session/always | gate.py:1104-1107 (`allow_permanent = not one_shot`, one_shot only for smart-deny / manual-only / scan-incomplete) | **confirmed** — "always" persists `plugin_rule:<rule_key>` to `command_allowlist` in config.yaml (gate.py:506-519) |
+| `approvals.mode: off` or session YOLO skips plugin approvals | gate.py:1299 | **confirmed** — keep mode `manual` |
+| Approval prompt shows `message` as description | gate.py:1451-1467; gateway path redacts secrets for display (gate.py:1150-1153) | **confirmed** — full URL goes into `message` |
+| `transform_tool_result`: first `str` return replaces the result; **fail-open** | tools/calls.py:324-341 | **confirmed** — a raising wrapper leaks raw content, so the plugin must catch internally |
+| `pre_llm_call` returns are appended to the current **user message** | hooks.md:686-708 (agent/turn_context.py) | **docs only** — exercise in tests |
+| Unit sandbox: no `PrivateNetwork`, no `RestrictAddressFamilies`, no `IPAddressDeny` → loopback TCP and Unix sockets reachable | nix/nixosModules.nix:212-234 | **confirmed** |
+| `ProtectHome = false` | nix/nixosModules.nix:228 | **confirmed** — /home/suzu is 0700, so blocked by mode, not by the sandbox |
+| Terminal tool inherits the parent env minus a blocklist of Hermes-known secret names (+ plugin-declared strip keys) | terminal_backends/local.py:922-933 `_make_run_env`; local_env_policy.py:32-75, :640 | **confirmed** — `API_SERVER_KEY` is a declared Hermes key (hermes_cli/config.py:863) |
+| Terminal commands run as the same uid (`hermes`) as the plugin | local backend, same unit | **confirmed** — anything the plugin can read (daemon token, `.env`), the agent's terminal can read too |
+| Tool handler call shape: `handler(args, **kwargs)`, kwargs filtered to what the handler accepts (`task_id`, `session_id`, …) | tools/registry.py:1015-1036 | **confirmed** |
+| `ctx.register_tool(name, toolset, schema, handler, check_fn=…, is_async=…, description=…, emoji=…)` | hermes_cli/plugins_context.py:297 | **confirmed** |
+| Tool Search's `tool_call` is unwrapped before hooks → hooks see the real tool name | tools/calls.py:384-407 | **confirmed** |
+| Hook ids: `session_id`, `turn_id`, `tool_call_id`, `conversation_id` (compression-stable) | tools/context.py:530-548 | **confirmed** |
+| Compaction can rotate the session id; `post_compaction` carries `old_session_id` | hooks.md:1186-1205 | **docs only** — plugin carries state across it |
+| Config merge replaces lists (deep merge on dicts only) → Nix-pinned `command_allowlist = []` wipes on activation | nix/configMergeScript.nix:28-35 | **confirmed** |
+| Managed mode (`.managed` present) makes `save_config` refuse → an "always" answer is in memory only until restart | hermes_cli/config.py:2243; gate.py:591-600 | **confirmed** |
+| `plugins.enabled` matches the path-derived key **or the manifest name** | hermes_cli/plugins_discovery.py:266-273 | **confirmed** (read); exercised in tests |
+| Registered tool inventory at REV-C (scratch HERMES_HOME, bundled plugins) | `tools.registry` enumeration: 71 tools incl. terminal, process_manage, execute_code, web_*, browser_cdp/dialog/exec/vault, computer_use, delegate_task, kanban_*, a2a_*, discord* | **observed** — source of the risk table |
+| Clawd source | `github:elf178174-maker/clawd-desktop-buddy` @ `21248d9b8a8d893d467bf6eeb1ffe24265612e0e`, MIT © 2026 Computerbror; `src/brain/agent/prompt.ts:81` `wrapUntrusted`, `src/brain/agent/runner.ts:83-96` `URL_RE`/`normUrl`/`collectUrls`, `:189` seeds seen-URLs from request + summon context, `:416` from tool results, `:582` egress check | **confirmed** |
+| `conversation_id` = first session id, stable across rotating compression, **shared by a delegated subagent** | hooks.md:399; agent/prompt_cache_scope.py:43-50 (reviewer) | **confirmed** — taint keyed on it too |
+| Agent-loop tools (`todo_list`, `memory`, `session_search`, `delegate_task`) are refused by `handle_function_call`; the loop fires their hooks itself | tools/calls.py:44, :427; agent/tool_executor.py:1858-1862 → inline_tool_executors.py:67 `apply_transform_tool_result` | **confirmed** — `session_search` results are wrapped |
+| `pre_llm_call` pieces > 10,000 chars spill to `$HERMES_HOME/hook_outputs/` | agent/turn_context.py:965-975; agent/hook_output_spill.py:24 (reviewer) | **confirmed** by reading; block capped < 9,000 |
+| `tool_search`/`tool_describe` fire pre/post_tool_call under their own names; results skip transform | agent/tool_executor.py:400-417; tools/calls.py:395-398 (reviewer) | **confirmed** — listed `low`, not outside |
+
+## Phase 4 — Zen extension: signing, native messaging, install (verified 2026-12-09)
+
+Zen `zen-beta-1.25.1b` (Firefox 161.0.1) from `zen-browser` flake input @ `3fbf7eed`; nixpkgs @ `c5553051`;
+Hermes REV-C a9994c5. Probes ran headless with a throwaway HOME and profile (scratchpad), never the real profile.
+
+| Claim | Where | Result |
+|---|---|---|
+| Zen accepts unsigned add-ons when `xpinstall.signatures.required = false` | `omni.ja` `modules/AppConstants.sys.mjs:113` `MOZ_REQUIRE_SIGNING: false` (release channel, `:142`) | **confirmed** |
+| Native messaging works in this Zen, MV3 background script, both directions | probe: `runtime.connectNative` → Python host got `{"hello":1}`, replied, got the echo | **observed** — host ran as uid 1000 (Suzu), argv = manifest path + extension id |
+| Zen reads user native-host manifests from `~/.mozilla/native-messaging-hosts/` | probe (host argv[1] = `$HOME/.mozilla/native-messaging-hosts/reika_probe.json`); lookup dirs `XREUserNativeManifests`/`XRESysNativeManifests` in `omni.ja` `modules/NativeManifests.sys.mjs:41-45` | **observed** |
+| Zen flake HM option `programs.zen-browser.nativeMessagingHosts` → nixpkgs `wrapFirefox { nativeMessagingHosts }` on Linux | zen flake `hm-module/package.nix:200`; `examples/14-native-messaging.nix` (also documents a non-HM package override) | **confirmed** |
+| `wrapFirefox` for a non-`firefox*` pname (no `MOZ_SYSTEM_DIR` patch) symlinks each host's `lib/mozilla/native-messaging-hosts/*` into `${MOZ_HOME:-~/.mozilla}/native-messaging-hosts` at every launch | nixpkgs `pkgs/applications/networking/browsers/firefox/wrapper.nix:78`, `:377-386` | **confirmed** — Zen needs one restart after the switch |
+| Policy `ExtensionSettings` with a `file://` `install_url` is re-tried on every startup (skip-if-same only for non-file URLs) | `omni.ja` `modules/PoliciesHelpers.sys.mjs` `installAddonFromURL` (first `if`); `browser/omni.ja` `modules/policies/Policies.sys.mjs:1877-1893` | **corrected 2026-12-09 (Security review M1)** — `onDownloadEnded` in the same helper cancels an install whose version is not newer, so a rebuilt `.xpi` lands **only with a bumped version**. Enforced by `zen-extension.lock.json` in the module; e2e check 7 upgrades a reused profile |
+| geckodriver refuses Zen ("binary is not a Firefox executable"); WebDriver BiDi on `--remote-debugging-port` works, incl. `webExtension.install {type: path}` | probe | **observed** — Gate 4 e2e drives Zen over BiDi directly |
+| Plugin tool handlers receive `task_id`, `session_id`, `conversation_id`, `user_task` — **not** `turn_id` (only `execute_code` gets it) | tools/calls.py:276-283 | **confirmed** — `browser_put_draft` sends the grant stored for the session; the daemon enforces it |
+| No built-in Hermes tool named `browser_get_page`/`browser_get_draft`/`browser_put_draft` | `rg` over the REV-C source: no hits | **confirmed** |
+| Policy `Preferences` may set `xpinstall.signatures.required` only when `MOZ_REQUIRE_SIGNING` is false | `browser/omni.ja` `modules/policies/Policies.sys.mjs:2878-2880` | **confirmed** — true for this Zen |
+| Policy-installed unsigned `.xpi` + locked pref + wrapper-linked host work end to end | `tests/companion/phase4/run.sh` (test Zen = real policies, only Reika in ExtensionSettings) | **observed** — 18/18 |
+| WebDriver BiDi refuses `moz-extension://` navigation unless `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` | Zen `omni.ja` `chrome/remote/content/components/RemoteAgent.sys.mjs:28,60`; `webdriver-bidi/modules/root/browsingContext.sys.mjs:1436-1444` | **confirmed** — test-only env |
+| Headless Zen: the window's initial tab is not returned by `tabs.query({})`; tabs created later are | e2e debug run (`all: []`, one focused normal window) | **observed** — test opens a new tab; extension also falls back to `windows.getLastFocused` |
+| `install_sources` gates about:addons "Install from file" (`installAddonFromAOM`) and web-triggered installs, not policy or Sync installs (`getInstallForURL`) | `omni.ja` `modules/AddonManager.sys.mjs:2242-2258`, `:2534`, `:2652-2653`; `EnterprisePoliciesParent.sys.mjs:582-589`, `:673-675` | **confirmed** — e2e: Reika still installs by policy with `"*".install_sources = [AMO]` |
+| Without private-browsing permission, `lastFocusedWindow` resolves to the newest normal window | Zen `omni.ja` `ext-tabs-base.js:1801-1806` (reviewer) | **confirmed by reading** — snapshot carries `focused`; summon ignores an unfocused tab |
+
+## Phase 5 — pet format, install, rendering (REV-C a9994c5, verified 2026-12-09)
+
+| Claim | Where | Result |
+|---|---|---|
+| Atlas 1536×1872, 8 cols × 9 rows, cells 192×208 | agent/pet/constants.py:13-16 | **confirmed** — `constants.json` unchanged |
+| 6 frames per state, 1100 ms loop | agent/pet/constants.py:18-19 | **confirmed** |
+| Row order idle, running-right, running-left, waving, jumping, failed, waiting, running, review | agent/pet/constants.py:72 `CODEX_STATE_ROWS` | **confirmed** |
+| Default scale 0.33, user range 0.1–3.0 | agent/pet/constants.py:25-29 | **confirmed** |
+| `pet.json` fields `id`/`displayName`/`description`/`spritesheetPath`; sheet `.webp` or `.png` (probe order declared, spritesheet.webp, .png, sprite.*) | agent/pet/store.py:5, :86-90 | **confirmed** |
+| State priority error→failed, celebrate→jump, just_completed→wave, awaiting_input→waiting, tool_running→run, reasoning→review, busy→run, idle | agent/pet/state.py:35-57 | **confirmed** |
+| Pets live in `get_hermes_home()/pets`; thumbnails in `pets/.thumbs/` | agent/pet/store.py:63-70 | **confirmed** — the service's HERMES_HOME |
+| Gateway reads the active pet's sheet and sends bytes + geometry + `scale` to the app | tui_gateway/server.py:1658-1712 (`_pet_cfg`, `_pet_config_scale`, `_pet_sprite_payload`) | **confirmed** |
+| Desktop draws with smoothing on into `round(192·scale)·devicePixelRatio` | apps/desktop/src/components/pet/pet-sprite.tsx:187-194, :372-376 | **confirmed** — exact only if scale·DPR = 1 |
+| Sprite mirrored by position (`facing`) | apps/desktop/src/components/pet/floating-pet.tsx:39, :366 | **confirmed** |
+| DP-1 output scale | `niri msg outputs` | **observed** 1.25 (fractional → no exact scale, spec Plan A fails). Suzu chose DP-1 scale **1** (2026-12-09); then `display.pet.scale = 1.0`. DPR in the app still to confirm live |
+| Desktop app runs native Wayland | `/proc/<pid>/cmdline` `--ozone-platform=wayland` | **observed** |
+| Popped-out pet = separate transparent, frameless, `alwaysOnTop`, `focusable: false` BrowserWindow; **not click-through on Linux** | apps/desktop/electron/main.ts:11987-12030; electron/pet-overlay.ts `petOverlayClickThrough` | **confirmed** — not used: roam needs in-window |
+| Roam is an app toggle in localStorage, default off, in-window only | apps/desktop/src/store/pet.ts:234-235; components/pet/use-pet-roam.ts:47 | **confirmed** — not settable from Nix |
+| `hermesHomeFiles`/`documents` copy a value only if `isPath` or `lib.isStorePath`; anything else is written as text | nix/moduleCommon.nix:742-760 (:755) | **confirmed** — first build installed a 79-byte path string as `spritesheet.webp`; fixed with per-file store paths + assertion |
+
+## Phase 6 — summon, images, skills (REV-C a9994c5, verified 2026-12-09)
+
+| Claim | Where | Result |
+|---|---|---|
+| Desktop app exposes a Wayland summon (CLI flag / URL scheme / API) | apps/desktop/electron/deep-link-protocol.ts:24-55; main.ts:16913-16935, :17071-17082; main-window-lifecycle.ts:56-90 | **partial** — a second launch's argv reaches the running app (`second-instance`); `hermes://launch` only focuses the main window, carries nothing; no URL/flag opens the composer with text |
+| `hermes://open/<path>` navigates the app; chat route `/:sessionId` | apps/desktop/src/app/contrib/hooks/use-desktop-integrations.ts:817-829; lib/hermes-open-target.ts:51-62, :158-172; app/contrib/surfaces.tsx:301-306 | **confirmed** — path must start `/`, no `..`, `\`, `:` |
+| `hermes://blueprint/<name>` inserts `/blueprint <name>` in the composer | use-desktop-integrations.ts:778-791 | **confirmed** — blueprints are automation templates (hermes_cli/cli_commands_mixin.py:1045), not usable for free text |
+| Quick-entry / HUD-snap shortcuts use Electron `globalShortcut` | electron/main.ts:12319, :12910 | **confirmed** — not served by niri (no GlobalShortcuts portal); fallback = `niri msg action focus-window` on app_id `hermes` |
+| Images enter a session via `image.attach` (backend path) / `image.attach_bytes` / `clipboard.paste` (backend clipboard) | tui_gateway/methods_prompt.py:1014-1095 | **confirmed** |
+| `vision_analyze` takes a local path / `file://`; native attach to a vision-capable main model, else the auxiliary vision model | tools/image_source.py:61-81; tools/vision_tools.py:1-6, :562-590 | **confirmed** — on `fast` (no mmproj) the aux route is needed → Suzu: `auxiliary.vision` → `deep` |
+| Skill format = `SKILL.md` with YAML frontmatter (`name`, `description` ≤ 60 chars for bundled, `version`, `author`, `license`, `platforms`, `metadata.hermes.*`) | skills/AGENTS.md "SKILL.md frontmatter", "Authoring standards" | **confirmed** |
+| Extra skill folders via `skills.external_dirs`; every skill is a `/skill-name` slash command | agent/skill_commands.py:141-143; agent/prompt_builder.py:1251; website/docs/user-guide/features/skills.md:76, :427-428 | **confirmed** — a Nix store dir can be listed there |
+| Clawd's five skills | clawd-desktop-buddy@21248d9b `resources/skills/{comment-refine,writing-polish,web-research,build-triage,file-organizer}/SKILL.md`; prompts in `src/shared/quick-actions.ts` | **confirmed** — tool names are Clawd's (`get_selected_text`, `fetch_page`, `run_command`, `move_path` …), must be mapped to Hermes tools |
+| Hermes window under niri | `niri msg -j windows` | **observed** — app_id `hermes`, title `Hermes` |
+| `web_extract` backend can be a plugin provider (no Firecrawl needed) | tools/web_tools.py:187-191 (`web.extract_backend`; non-built-in names resolve via the provider registry); hermes_cli/plugins_registrars.py:51 `register_web_search_provider`; agent/web_search_provider.py:64-100 (`supports_extract`, `extract(urls)`); plugins/web/searxng/ (shape) | **confirmed** 2026-12-10 — supersedes STATE's "offline candidate is a self-hosted Firecrawl" |
+| System prompt = three tiers stable → context → volatile; volatile = skills index, memory, `after_memory` plugin sections, profile line, timestamp, env hints | agent/system_prompt.py:772-835 | **confirmed** 2026-12-12 |
+| Timestamp line is date-only (`Conversation started: <day>`) + Model/Provider/Platform; byte-stable for the day | agent/system_prompt.py:521-545 | **confirmed** 2026-12-12 — a day change touches only the tail |
+| Qwen3.5 chat template renders the tool schemas **before** the system message (`<|im_start|>system\n# Tools … <tools>`) | `GET /upstream/fast/props` `chat_template` | **observed** 2026-12-12 — a system-prompt change re-prefills everything after the tool block |
+| Two fresh sessions on the same day, no rebuild, share the whole prefix | llama-server log via `/logs/stream/upstream` | **observed** 2026-12-12 — session 2 prefilled **21 / ~11.5k** tokens |
+| Image routing: `agent.image_input_mode` (auto/native/text, global) → in `auto` an **explicit `auxiliary.vision` forces `text`** (aux describes, even for a vision-capable main model) → else per-model `supports_vision` | agent/image_routing.py:1-9, :404-420, :273-282 | **confirmed** 2026-12-12 — today's `auxiliary.vision = llama-swap/deep` blocks native vision on a `deep` session |
+| Per-model vision flag: `providers.<name>.models.<model>.supports_vision` (named custom provider resolved via requested/config provider name) | agent/image_routing.py:141-173, :376-389 | **confirmed** 2026-12-12 |
+| `vision_analyze` native fast path = routing `native` AND tool-result images accepted (same per-model lookup); main model read from the **live session runtime** first, config default second | tools/vision_tools.py:561-592; agent/auxiliary_client.py:2391-2411 | **confirmed** 2026-12-12 — a session created on `deep` is judged as `deep` |
+| `auxiliary.vision` auto route: main provider+model, then openrouter/nous/deepinfra (need keys), else none | agent/auxiliary_client.py:5397-5423, :5267 | **confirmed** 2026-12-12 — on `fast` (no mmproj) a vision call would fail; no keys → no cloud fallback |
+| `vision_analyze` availability is decided when the chat is created: native fast path (runtime main model) OR aux vision client; the session model is bound later at the turn | tools/vision_tools.py:953-959; agent/turn_context.py:616; agent.log 16:19:50.530 vs .817 | **confirmed** 2026-12-12 — with aux `auto`, a chat created on `deep` has no `vision_analyze` (default model `fast` checked) |
+| `image.attach` + `_route_turn_images` decide image mode from the agent's own model at submit | tui_gateway/methods_prompt.py:1039-1060; tui_gateway/prompt_turn.py:216-246 | **confirmed** 2026-12-12 — not used (Suzu chose the revert) |
+| llama-swap v279 supports `hooks.on_startup.preload` | binary yaml tags `hooks`/`on_startup`/`preload` in `/app/llama-swap` (v279 8c8589e); image README "Preload models on startup with `hooks`" (#235) | **confirmed** 2026-12-12 — live effect checked after container restart |
+| `agent.image_input_mode: native` is an absolute override of the aux-forces-text rule | agent/image_routing.py:413-415; hermes_cli/config_defaults.py:261-266 | **confirmed** 2026-12-12 — gate simulation on the built config: creation → tool offered; deep → native; fast → aux |
+| llama-server (b13024) accepts an image part inside a `tool` message | direct request to `deep` via llama-swap | **observed** 2026-12-12 — 2,322 prompt tokens, correct answer |
+| A text-only llama-server rejects images with 500 "image input is not supported", not in Hermes' strip list | live `fast` request; agent/message_sanitization.py:404-427 | **confirmed** 2026-12-12 — reason for the mmproj safety net |
+| llama-server Vulkan build offloads the mmproj to GPU unless `--no-mmproj-offload` | DRM fdinfo `drm-memory-vram` of throwaway servers, 2026-12-14 | **observed** — +864 MiB by default, +0 with the flag; live fast 506 MiB = baseline |
+| [SUZU-EYES] Mod+G summons the Hermes window, or focuses the open one across outputs and workspaces | Suzu by hand | **observed** 2026-12-14 |
+| [SUZU-EYES] Mod+A (`look`) runs on `deep` (reasoning high) and describes the screen accurately | Suzu by hand | **observed** 2026-12-14 |
+| [SUZU-EYES] Mod+Shift+A (`look-region`) works; the turn also carries the summon context (niri focused window `app_id` + title; page/selection when Zen is focused) | Suzu by hand; reika_desktopd.py `summon` | **observed** 2026-12-14 — the window metadata is the **focused** window at summon, not read from the image: a region over another window still names the focused one |
+| [SUZU-EYES] OpenDeck LCD 1-6 (summon, refine, polish, look, look-region, research) via `reika-ctl summon [--action …]` | Suzu by hand, akp03 plugin 0.8.1, OpenDeck 2.12.0 | **observed** 2026-12-14 — all six work |
+| [SUZU-EYES] `look` summon carries window/page metadata but no selection or draft | Suzu by hand after switch to `i24hka0j…` | **observed** 2026-12-14 |
+| [SUZU-EYES] Gaming mode (`gpu-free`): `look` stops before capture with a desktop notification to run `gpu-back`; after `gpu-back` it works | Suzu by hand | **observed** 2026-12-14 |
+| [SUZU-EYES] refine + polish after the text-only-turn fix: 0 tool calls, 0 approval prompts (agent.log) | Suzu by hand on `yp5dn2wi…`, runs 21:43:44 / 21:44:09 | **observed** 2026-12-14 — Gate 6 passed |
+| Hermes' custom provider sends reasoning as top-level `reasoning_effort` (clamped); disabled → `"none"` | plugins/model-providers/custom/__init__.py:73-88 | **confirmed** 2026-12-14 — deep's template rejects `none` (accepts xhigh/high/low/off), so thinking-off cannot go through Hermes |
+| A per-chat `reasoning_effort` (session.create) beats `agent.reasoning_overrides` | tui_gateway/agent_factory.py:694; methods_session_model_guard.py:32-51 | **confirmed** 2026-12-14 |
+| llama-server b13024 ignores the `reasoning` object; honours top-level `reasoning_effort` and `chat_template_kwargs.enable_thinking`; `chat_template_kwargs.reasoning_effort: off` → 500 (conflicts with the server's enable_thinking) | direct requests to deep via llama-swap | **observed** 2026-12-14 — low 175 / high 303 / off 101 tokens on one prompt |
+| llama-swap v279 `filters.setParamsByID` serves an extra name on the same process with forced params; the name is not listed in `/v1/models` | /app/llama-swap embedded docs; throwaway container; live `deep-quick` (0 reasoning, one process in /running) | **observed** 2026-12-14 |

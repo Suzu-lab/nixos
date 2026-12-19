@@ -69,6 +69,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    # Hermes Agent — Reika's brain (docs/companion/SPEC.md). Pinned to an exact revision: upstream
+    # moves ~650 commits/day and has removed whole APIs before. Deliberately WITHOUT
+    # `nixpkgs.follows` for now, so it builds against the nixpkgs its own lock was tested with.
+    # Bump only as its own step, then re-check docs/companion/VERIFIED.md.
+    hermes-agent.url = "github:NousResearch/hermes-agent/a9994c56650480a17dd16d448819010c86a986d9";
+
   };
 
   outputs =
@@ -93,8 +99,17 @@
       };
       
       username = "suzu";
+
+      # Reika's pet (Phase 5): Nix-built atlas, contact sheets, and the art package's validator.
+      reikaPet = pkgs.callPackage ./modules/ai/hermes/pet.nix { };
     in
     {
+      checks.${system}.reika-pet = reikaPet.check;
+      packages.${system} = {
+        reika-pet = reikaPet.atlas;
+        reika-pet-contact = reikaPet.contact;
+      };
+
       nixosConfigurations = {
         yosai = nixpkgs.lib.nixosSystem {
           inherit system;

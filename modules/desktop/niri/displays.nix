@@ -10,7 +10,7 @@
       # Main display
       "DP-1" = {
         enable = true;
-        #        scale = 1;
+        scale = 1;
         focus-at-startup = true; # main 4K always focused at login, never the Virtual-1 stream head
         mode = {
           width = 3840;
@@ -33,7 +33,7 @@
           refresh = 73.778;
         };
         position = {
-          x = 3072;
+          x = 3840;
           y = 600;
         };
         transform.rotation = 270;
@@ -47,7 +47,7 @@
           refresh = 74.991;
         };
         position = {
-          x = 256;
+          x = 640;
           y = -1080;
         };
         transform.rotation = 180;

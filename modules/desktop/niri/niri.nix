@@ -80,10 +80,6 @@ in
               # Noctalia 5.0.0 renamed the binary from "noctalia-shell" to "noctalia".
               command = ["noctalia"];
             }
-          ] ++ lib.optionals config.suzu.ai.companionHost.enable [
-            # Autostart the AI companion. The window rule below pins her avatar fullscreen on
-            # the Hyte Y70 (DP-2); the app retries the backend WS until the docker stack is up.
-            { command = [ "companion" ]; }
           ];
           # NOTE: the phone control panel (ai-cockpit) used to be spawned here. It's now a systemd
           # USER service bound to graphical-session.target — see modules/nixos/tailscale.nix — so it
@@ -121,22 +117,11 @@ in
               open-floating = true;
             }
             {
-              # Privacy for the AI companion's screen vision (Phase 7): render these
+              # Privacy for Reika's screen captures (Mod+A looks, grim): render these
               # windows as black rectangles in screen-captures/screenshots only, so the
-              # vision model structurally cannot see secrets even mid screen-share.
+              # vision model structurally cannot see secrets.
               matches = [ { app-id = "(?i)keepassxc|bitwarden|1password|proton.?pass|signal"; } ];
               block-out-from = "screen-capture";
-            }
-            {
-              # AI companion avatar: pin it fullscreen on the Hyte Y70 touchscreen (DP-2).
-              matches = [ { app-id = "^companion-client$"; title = "Avatar$"; } ];
-              open-on-output = "DP-2";
-              open-fullscreen = true;
-            }
-            {
-              # AI companion text prompt: floating panel on the main screen (summon: Mod+G).
-              matches = [ { app-id = "^companion-client$"; title = "Prompt$"; } ];
-              open-floating = true;
             }
             {
               # Steam/Proton games (XWayland via xwayland-satellite) present as
